@@ -19,6 +19,8 @@ import {
 import {
     buildSessionRuntimeActivityProjectionPatch,
 } from './sessionRuntimeActivityProjection';
+import { forgetSessionTranscriptRows } from './persistentTranscriptPageCache';
+import { resolveTranscriptPageCacheStore } from './persistentTranscriptPageCacheStore';
 export { handleNewMessageSocketUpdate } from './sessionSocketUpdate';
 export { handleMessageUpdatedSocketUpdate } from './sessionSocketUpdate';
 export { fetchAndApplySessions } from './sessionSnapshot';
@@ -76,6 +78,9 @@ export function handleDeleteSessionSocketUpdate(params: {
 
     // Clear any cached git status
     clearScmStatusForSession(sessionId);
+
+    // Drop the message rows this device kept for the session
+    void forgetSessionTranscriptRows(resolveTranscriptPageCacheStore(), sessionId);
 
     log.log(`🗑️ Session ${sessionId} deleted from local storage`);
 }

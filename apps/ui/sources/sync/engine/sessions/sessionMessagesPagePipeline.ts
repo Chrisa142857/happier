@@ -13,6 +13,7 @@ import { normalizeRawMessage, type NormalizedMessage } from '@/sync/typesRaw';
 import { applyTranscriptObservationMetadata } from '@/sync/domains/messages/transcriptObservationProvenance';
 import { getTaskLifecycleEventFromRawContent, type TaskLifecycleEvent } from './taskLifecycle';
 import {
+    buildTranscriptStreamCacheKey,
     fetchTranscriptPageWithCache,
     type TranscriptPageCacheEvent,
     type TranscriptPageCacheStore,
@@ -402,6 +403,7 @@ export async function runSessionMessagesPagePipeline(params: {
     const transcriptPageCache = params.transcriptPageCache === undefined
         ? { store: resolveTranscriptPageCacheStore(), scopeKey: resolveTranscriptPageCacheScopeKey() }
         : params.transcriptPageCache;
+    let answeredFromDevice = false;
     const data = await fetchTranscriptPageWithCache({
         sessionId: params.sessionId,
         purpose: params.purpose,
@@ -413,7 +415,10 @@ export async function runSessionMessagesPagePipeline(params: {
             request: params.request,
             page,
         }),
-        onCacheEvent: recordTranscriptPageCacheTelemetry,
+        onCacheEvent: (event) => {
+            if (event.kind === 'served' || event.kind === 'revalidated') answeredFromDevice = true;
+            recordTranscriptPageCacheTelemetry(event);
+        },
     });
     if (params.shouldContinue?.() === false) return skippedPageResult(params.page.direction, 'superseded');
     recordMessagePageTelemetry(params.purpose, data.messages.length);
@@ -451,6 +456,21 @@ export async function runSessionMessagesPagePipeline(params: {
         !decryptedMessages[index]
         || (message.content.t === 'encrypted' && decryptedMessages[index]?.content === null)
     ))) {
+        const store = transcriptPageCache?.store ?? null;
+        const scopeKey = transcriptPageCache?.scopeKey ?? null;
+        if (answeredFromDevice && store && scopeKey) {
+            // Rows kept on this device no longer decrypt (for example after a key change):
+            // forget them and answer this page from the server instead.
+            const key = buildTranscriptStreamCacheKey({
+                scopeKey,
+                sessionId: params.sessionId,
+                scope: params.page.scope,
+                sidechainId: params.page.sidechainId,
+            });
+            await store.update(key, () => null).catch(() => undefined);
+            recordTranscriptPageCacheTelemetry({ kind: 'error', purpose: params.purpose });
+            return runSessionMessagesPagePipeline({ ...params, transcriptPageCache: null });
+        }
         throw new SessionMessagePageDecryptionError();
     }
 

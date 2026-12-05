@@ -272,7 +272,21 @@ export function registerSessionMessageRoutes(app: Fastify) {
                 role: SessionMessageRoleSchema.optional(),
                 roles: z.string().optional(),
                 projection: z.enum(["turns"]).optional(),
+                // Rows with afterSeq < seq < beforeSeq (either bound optional) whose updatedAt is
+                // after this epoch-ms time, oldest seq first. Lets a client that keeps rows on the device find rows edited since it
+                // last looked, without downloading the rows that did not change.
+                changedAfter: z.coerce.number().int().min(0).optional(),
             }).superRefine((value, ctx) => {
+                if (value.changedAfter !== undefined && (
+                    value.projection !== undefined
+                    || value.role !== undefined
+                    || value.roles !== undefined
+                )) {
+                    ctx.addIssue({
+                        code: z.ZodIssueCode.custom,
+                        message: "changedAfter cannot be combined with projection or role filters",
+                    });
+                }
                 if (value.projection === "turns" && value.afterSeq !== undefined) {
                     ctx.addIssue({
                         code: z.ZodIssueCode.custom,
@@ -287,7 +301,7 @@ export function registerSessionMessageRoutes(app: Fastify) {
                         message: "projection=turns requires a single chain scope",
                     });
                 }
-                if (value.beforeSeq !== undefined && value.afterSeq !== undefined) {
+                if (value.beforeSeq !== undefined && value.afterSeq !== undefined && value.changedAfter === undefined) {
                     ctx.addIssue({
                         code: z.ZodIssueCode.custom,
                         message: 'beforeSeq and afterSeq are mutually exclusive',
@@ -318,14 +332,18 @@ export function registerSessionMessageRoutes(app: Fastify) {
                   role?: unknown;
                   roles?: unknown;
                   projection?: unknown;
+                  changedAfter?: number;
               }>
             | undefined;
-        const { limit = 150, beforeSeq, afterSeq } = query ?? {};
+        const { limit = 150, beforeSeq, afterSeq, changedAfter } = query ?? {};
         const parsedRoles = resolveRequestedMessageRoles(query);
         if (!parsedRoles.ok) {
             return reply.code(400).send({ error: "Invalid parameters", code: "invalid-role" });
         }
         const roles = parsedRoles.roles;
+        if (changedAfter !== undefined && (query?.projection !== undefined || roles.length > 0)) {
+            return reply.code(400).send({ error: "Invalid parameters", code: "invalid-changed-after" });
+        }
 
         const scope = (() => {
             const raw = query?.scope;
@@ -400,6 +418,33 @@ export function registerSessionMessageRoutes(app: Fastify) {
         }
         if (afterSeq !== undefined) {
             where.seq = { gt: afterSeq };
+        }
+
+        if (changedAfter !== undefined) {
+            if (afterSeq !== undefined || beforeSeq !== undefined) {
+                where.seq = {
+                    ...(afterSeq !== undefined ? { gt: afterSeq } : {}),
+                    ...(beforeSeq !== undefined ? { lt: beforeSeq } : {}),
+                };
+            }
+            where.updatedAt = { gt: new Date(changedAfter) };
+            // Rows never edited since insert (rowRevision 0) are already current on any device that
+            // holds them, so they are left out; only rows written again since then are returned.
+            where.rowRevision = { gt: 0 };
+            const changed = await db.sessionMessage.findMany({
+                where,
+                orderBy: { seq: 'asc' },
+                take: limit + 1,
+                select: SESSION_MESSAGE_LIST_SELECT,
+            });
+            const changedHasMore = changed.length > limit;
+            return reply.send({
+                messages: (changedHasMore ? changed.slice(0, limit) : changed).map(serializeSessionMessageListRow),
+                hasMore: changedHasMore,
+                nextBeforeSeq: null,
+                nextAfterSeq: null,
+                changedAfter,
+            });
         }
 
         const messages = await db.sessionMessage.findMany({

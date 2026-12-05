@@ -20,9 +20,11 @@
  *  - an older page (`beforeSeq`): served from the cache when the cache holds it.
  * Every network page that is eligible is merged back in.
  *
- * Limits: a row edited in place while no client of this device was open, and older than the
- * revalidated tail, stays at its cached version until it scrolls out of the cache. Rows updated
- * by live socket events while the app is open are patched in place (see `noteLiveTranscriptRow`).
+ * Edits: rows are edited in place on the server (streamed replies, delivery state). On every
+ * reopen the tail is refetched, and rows below the tail edited since `changedAt` are fetched with
+ * `changedAfter` (servers that do not echo it get no cache). While the app is open, live socket
+ * edits patch cached rows (see `noteLiveTranscriptRow`). Rows a server deletes by retention stay
+ * in the device copy until they leave the cache.
  */
 import type { ApiMessage, ApiSessionMessagesResponse } from '@/sync/api/types/apiTypes';
 
@@ -33,6 +35,11 @@ export type TranscriptPageCacheRecordV1 = {
     hi: number;
     atStart: boolean;
     touchedAt: number;
+    /**
+     * Every server edit made before this time (epoch ms, server clock) is reflected in `rows`.
+     * Missing on records that cannot vouch for that; such records are refetched on reopen.
+     */
+    changedAt?: number;
 };
 
 export type TranscriptPageCacheStore = Readonly<{
@@ -41,6 +48,8 @@ export type TranscriptPageCacheStore = Readonly<{
         key: string,
         update: (current: TranscriptPageCacheRecordV1 | null) => TranscriptPageCacheRecordV1 | null,
     ) => Promise<void>;
+    /** Delete every stream whose key matches. */
+    removeWhere?: (matches: (key: string) => boolean) => Promise<void>;
 }>;
 
 export type TranscriptPageRequest = Readonly<{
@@ -64,6 +73,52 @@ const REVALIDATE_MAX_PAGES = 2;
 export const MAX_ROWS_PER_STREAM = 1500;
 /** Rough cap on one stream's stored JSON, in characters. */
 const MAX_STREAM_JSON_CHARS = 8_000_000;
+/** Edits are looked up from a little before the recorded time, for writes that commit late. */
+export const CHANGED_AFTER_MARGIN_MS = 5 * 60_000;
+/** Edited rows below the tail are read in pages of this size, up to CHANGED_MAX_PAGES pages; */
+const CHANGED_PAGE_LIMIT = 200;
+/** with more edits than that the stream is refetched instead of patched. */
+const CHANGED_MAX_PAGES = 3;
+/** Scope keys whose server ignored `changedAfter`; the reopen shortcut is skipped for them. */
+const scopesWithoutChangedAfter = new Set<string>();
+
+export function resetChangedAfterSupportForTests(): void {
+    scopesWithoutChangedAfter.clear();
+}
+
+function rowUpdatedAt(row: ApiMessage): number {
+    return typeof row.updatedAt === 'number' ? row.updatedAt : row.createdAt;
+}
+
+function maxUpdatedAt(rows: readonly ApiMessage[]): number | undefined {
+    let out: number | undefined;
+    for (const row of rows) {
+        const at = rowUpdatedAt(row);
+        if (Number.isFinite(at) && (out === undefined || at > out)) out = at;
+    }
+    return out;
+}
+
+/** A stored record that is well formed enough to answer reads from; anything else is ignored. */
+export function isUsableTranscriptPageCacheRecord(value: unknown): value is TranscriptPageCacheRecordV1 {
+    if (!value || typeof value !== 'object') return false;
+    const record = value as Partial<TranscriptPageCacheRecordV1>;
+    if (record.v !== 1 || !Array.isArray(record.rows)) return false;
+    if (typeof record.lo !== 'number' || !Number.isFinite(record.lo)) return false;
+    if (typeof record.hi !== 'number' || !Number.isFinite(record.hi)) return false;
+    if (typeof record.atStart !== 'boolean') return false;
+    if (record.changedAt !== undefined && (typeof record.changedAt !== 'number' || !Number.isFinite(record.changedAt))) return false;
+    let previousSeq = -Infinity;
+    for (const row of record.rows as unknown[]) {
+        if (!row || typeof row !== 'object') return false;
+        const candidate = row as Partial<ApiMessage>;
+        if (typeof candidate.id !== 'string' || typeof candidate.seq !== 'number' || !Number.isFinite(candidate.seq)) return false;
+        if (typeof candidate.createdAt !== 'number' || !candidate.content || typeof candidate.content !== 'object') return false;
+        if (candidate.seq <= previousSeq || candidate.seq < record.lo || candidate.seq > record.hi) return false;
+        previousSeq = candidate.seq;
+    }
+    return true;
+}
 
 type Coverage = Readonly<{ lo: number; hi: number }>;
 
@@ -178,6 +233,8 @@ export function mergeTranscriptPage(
             hi: effectiveHi,
             atStart: coverage.lo <= 0,
             touchedAt: now,
+            // Rows fetched just now carry every edit made before the newest of them.
+            ...(fetched.length > 0 ? { changedAt: maxUpdatedAt(fetched) } : {}),
         });
     }
 
@@ -191,6 +248,8 @@ export function mergeTranscriptPage(
         hi: coverage.hi === Infinity ? effectiveHi : Math.max(current.hi, effectiveHi),
         atStart: current.atStart || coverage.lo <= 0,
         touchedAt: now,
+        // A page merged into older rows cannot vouch for edits to those rows; keep the old mark.
+        ...(current.changedAt !== undefined ? { changedAt: current.changedAt } : {}),
     });
 }
 
@@ -234,6 +293,21 @@ export function buildTranscriptStreamCacheKey(params: Readonly<{
     return `${params.scopeKey}|${params.sessionId.length}:${params.sessionId}|${params.scope}|${sidechain}`;
 }
 
+/** True for every stream key of `sessionId`, under any server/account scope. */
+export function isTranscriptStreamKeyForSession(key: string, sessionId: string): boolean {
+    return key.includes(`|${sessionId.length}:${sessionId}|`);
+}
+
+/** Drop everything this device keeps for a deleted session. Never throws. */
+export async function forgetSessionTranscriptRows(store: TranscriptPageCacheStore | null, sessionId: string): Promise<void> {
+    if (!store?.removeWhere) return;
+    try {
+        await store.removeWhere((key) => isTranscriptStreamKeyForSession(key, sessionId));
+    } catch {
+        // Best effort.
+    }
+}
+
 export type FetchTranscriptPageWithCacheParams = Readonly<{
     sessionId: string;
     purpose: TranscriptPagePurpose;
@@ -261,7 +335,7 @@ async function safeRead(
 ): Promise<TranscriptPageCacheRecordV1 | null> {
     try {
         const record = await store.read(key);
-        return record && record.v === 1 && Array.isArray(record.rows) ? record : null;
+        return isUsableTranscriptPageCacheRecord(record) ? record : null;
     } catch {
         onCacheEvent?.({ kind: 'error', purpose });
         return null;
@@ -280,10 +354,25 @@ async function safeMerge(
     if (pages.length === 0) return;
     try {
         await store.update(key, (current) => {
-            let record = reset ? null : current;
+            let record = reset || !isUsableTranscriptPageCacheRecord(current) ? null : current;
             for (const page of pages) record = mergeTranscriptPage(record, page.rows, page.coverage, now);
             return record;
         });
+        onCacheEvent?.({ kind: 'stored', purpose });
+    } catch {
+        onCacheEvent?.({ kind: 'error', purpose });
+    }
+}
+
+async function safeUpdate(
+    store: TranscriptPageCacheStore,
+    key: string,
+    update: (current: TranscriptPageCacheRecordV1 | null) => TranscriptPageCacheRecordV1 | null,
+    onCacheEvent: FetchTranscriptPageWithCacheParams['onCacheEvent'],
+    purpose: TranscriptPagePurpose,
+): Promise<void> {
+    try {
+        await store.update(key, (current) => update(isUsableTranscriptPageCacheRecord(current) ? current : null));
         onCacheEvent?.({ kind: 'stored', purpose });
     } catch {
         onCacheEvent?.({ kind: 'error', purpose });
@@ -320,6 +409,16 @@ export async function fetchTranscriptPageWithCache(
         return response;
     };
 
+    /** A fresh latest page replaces whatever the device held for this stream. */
+    const fetchLatestAndReset = async (): Promise<ApiSessionMessagesResponse> => {
+        const response = await fetchNetwork(page);
+        const coverage = coverageOfResponse(page.requestPath, response);
+        if (coverage) {
+            await safeMerge(store, key, [{ rows: response.messages, coverage }], now(), onCacheEvent, purpose, true);
+        }
+        return response;
+    };
+
     if (purpose === 'older' && page.direction === 'older') {
         const query = readQuery(page.requestPath);
         const beforeSeq = query ? readFiniteInteger(query, 'beforeSeq') : null;
@@ -344,17 +443,68 @@ export async function fetchTranscriptPageWithCache(
     if (!isLatestPage) return fetchAndStore();
 
     const record = await safeRead(store, key, onCacheEvent, purpose);
-    if (!record || record.rows.length === 0) {
+    if (!record || record.rows.length === 0 || record.changedAt === undefined || scopesWithoutChangedAfter.has(scopeKey)) {
         onCacheEvent?.({ kind: 'miss', purpose });
-        return fetchAndStore();
+        return fetchLatestAndReset();
     }
 
-    // Revalidate the newest cached rows and fetch anything after them.
+    const recordChangedAt = record.changedAt;
     const anchorIndex = Math.max(0, record.rows.length - REVALIDATE_TAIL_ROWS);
-    let afterSeq = record.rows[anchorIndex]!.seq - 1;
+    const anchorSeq = record.rows[anchorIndex]!.seq;
+    const observed: ApiMessage[] = [];
     let working: TranscriptPageCacheRecordV1 = record;
-    const fetchedPages: Array<{ rows: readonly ApiMessage[]; coverage: Coverage }> = [];
     let networkRows = 0;
+
+    // 1. Rows below the tail that were edited since this device last looked.
+    const edited: ApiMessage[] = [];
+    if (anchorIndex > 0) {
+        const changedAfter = Math.max(0, Math.trunc(recordChangedAt - CHANGED_AFTER_MARGIN_MS));
+        // Only rows this device holds: lo <= seq < anchorSeq. Edited rows come oldest seq first.
+        let changedAfterSeq: number | undefined = record.lo >= 1 ? record.lo - 1 : undefined;
+        let complete = false;
+        for (let pageIndex = 0; pageIndex < CHANGED_MAX_PAGES; pageIndex += 1) {
+            const fromSeq = changedAfterSeq;
+            const changedPath = withQuery(page.requestPath, (q) => {
+                if (fromSeq !== undefined) q.set('afterSeq', String(fromSeq));
+                else q.delete('afterSeq');
+                q.set('beforeSeq', String(anchorSeq));
+                q.set('changedAfter', String(changedAfter));
+                q.set('limit', String(CHANGED_PAGE_LIMIT));
+            });
+            const changed = await fetchNetwork({
+                ...page,
+                direction: 'older',
+                requestPath: changedPath,
+                limit: CHANGED_PAGE_LIMIT,
+                beforeSeq: anchorSeq,
+                afterSeq: fromSeq,
+            });
+            if (typeof changed.changedAfter !== 'number') {
+                // The server ignored the filter: it cannot report edits, so do not answer from rows.
+                scopesWithoutChangedAfter.add(scopeKey);
+                onCacheEvent?.({ kind: 'miss', purpose });
+                return fetchLatestAndReset();
+            }
+            edited.push(...changed.messages);
+            networkRows += changed.messages.length;
+            observed.push(...changed.messages);
+            if (changed.hasMore !== true || changed.messages.length === 0) {
+                complete = true;
+                break;
+            }
+            changedAfterSeq = maxSeq(changed.messages);
+        }
+        if (!complete) {
+            // Too many edits to patch: start over from the latest page.
+            onCacheEvent?.({ kind: 'miss', purpose });
+            return fetchLatestAndReset();
+        }
+        working = patchEditedRows(working, edited);
+    }
+
+    // 2. Revalidate the newest cached rows and fetch anything after them.
+    let afterSeq = anchorSeq - 1;
+    const fetchedPages: Array<{ rows: readonly ApiMessage[]; coverage: Coverage }> = [];
     let exhausted = false;
     for (let pageIndex = 0; pageIndex < REVALIDATE_MAX_PAGES; pageIndex += 1) {
         const revalidatePath = withQuery(page.requestPath, (q) => {
@@ -373,6 +523,7 @@ export async function fetchTranscriptPageWithCache(
         const coverage = coverageOfResponse(revalidatePath, response);
         if (!coverage) break;
         networkRows += response.messages.length;
+        observed.push(...response.messages);
         fetchedPages.push({ rows: response.messages, coverage });
         working = mergeTranscriptPage(working, response.messages, coverage, now());
         if (coverage.hi === Infinity) {
@@ -382,18 +533,25 @@ export async function fetchTranscriptPageWithCache(
         afterSeq = coverage.hi;
     }
 
+    // Every row the cache holds is now current up to the newest edit seen in these responses.
+    const observedAt = maxUpdatedAt(observed);
+    const changedAt = observedAt === undefined ? recordChangedAt : Math.max(recordChangedAt, observedAt);
+    const saveObserved = () => safeUpdate(store, key, (current) => {
+        let next = current;
+        if (!next) return next;
+        next = patchEditedRows(next, edited);
+        for (const fetchedPage of fetchedPages) next = mergeTranscriptPage(next, fetchedPage.rows, fetchedPage.coverage, now());
+        return { ...next, changedAt };
+    }, onCacheEvent, purpose);
+
     if (!exhausted) {
-        // Too much is new: one latest page is cheaper than catching up row by row.
+        // Too much is new: keep what was fetched, then take one latest page.
+        await saveObserved();
         onCacheEvent?.({ kind: 'miss', purpose });
-        const response = await fetchNetwork(page);
-        const coverage = coverageOfResponse(page.requestPath, response);
-        if (coverage) {
-            await safeMerge(store, key, [{ rows: response.messages, coverage }], now(), onCacheEvent, purpose);
-        }
-        return response;
+        return fetchAndStore();
     }
 
-    await safeMerge(store, key, fetchedPages, now(), onCacheEvent, purpose);
+    await saveObserved();
     const served = readDescendingPageFromCache(working, Infinity, limit);
     if (!served) {
         onCacheEvent?.({ kind: 'miss', purpose });
@@ -406,6 +564,21 @@ export async function fetchTranscriptPageWithCache(
         rowsFromNetwork: networkRows,
     });
     return served;
+}
+
+/** Replace cached rows by id with newer server versions; rows the cache does not hold are ignored. */
+function patchEditedRows(record: TranscriptPageCacheRecordV1, edited: readonly ApiMessage[]): TranscriptPageCacheRecordV1 {
+    if (edited.length === 0) return record;
+    const byIdEdited = byId(edited);
+    let rows: ApiMessage[] | null = null;
+    for (let index = 0; index < record.rows.length; index += 1) {
+        const row = record.rows[index]!;
+        const next = byIdEdited.get(row.id);
+        if (!next || next.seq !== row.seq || rowUpdatedAt(next) < rowUpdatedAt(row)) continue;
+        if (!rows) rows = record.rows.slice();
+        rows[index] = next;
+    }
+    return rows ? { ...record, rows } : record;
 }
 
 /**

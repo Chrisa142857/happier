@@ -36,6 +36,8 @@ export const ApiSessionMessagesResponseSchema = z.object({
     hasMore: z.boolean().optional(),
     nextBeforeSeq: z.number().nullable().optional(),
     nextAfterSeq: z.number().nullable().optional(),
+    /** Echoed by servers that understand `changedAfter`; absent means the filter was ignored. */
+    changedAfter: z.number().optional(),
 });
 
 //
