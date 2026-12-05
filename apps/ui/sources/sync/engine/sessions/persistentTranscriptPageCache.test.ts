@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import type { ApiMessage, ApiSessionMessagesResponse } from '@/sync/api/types/apiTypes';
 
@@ -9,19 +9,24 @@ import {
     noteLiveTranscriptRow,
     readDescendingPageFromCache,
     REVALIDATE_TAIL_ROWS,
+    resetChangedAfterSupportForTests,
     type TranscriptPageCacheRecordV1,
     type TranscriptPageCacheStore,
     type TranscriptPageRequest,
 } from './persistentTranscriptPageCache';
 
-function row(seq: number, text = `m${seq}`, updatedAt = seq): ApiMessage {
+/** Server clock: one minute between consecutive rows. */
+const T0 = 1_800_000_000_000;
+const at = (seq: number) => T0 + seq * 60_000;
+
+function row(seq: number, text = `m${seq}`, updatedAt = at(seq)): ApiMessage {
     return {
         id: `id-${seq}`,
         seq,
         localId: null,
         sidechainId: null,
         content: { t: 'encrypted', c: text } as ApiMessage['content'],
-        createdAt: seq,
+        createdAt: at(seq),
         updatedAt,
     };
 }
@@ -40,7 +45,8 @@ function memoryStore(): TranscriptPageCacheStore & { records: Map<string, Transc
 }
 
 /** A fake server holding rows 1..n of the main stream, with the real paging rules. */
-function fakeServer(initialRows: ApiMessage[]) {
+function fakeServer(initialRows: ApiMessage[], options: Readonly<{ supportsChangedAfter?: boolean }> = {}) {
+    const supportsChangedAfter = options.supportsChangedAfter ?? true;
     let rows = initialRows.slice();
     const requests: string[] = [];
     const fetchNetwork = async (page: TranscriptPageRequest): Promise<ApiSessionMessagesResponse> => {
@@ -49,6 +55,15 @@ function fakeServer(initialRows: ApiMessage[]) {
         const limit = Number(query.get('limit') ?? 150);
         const afterSeq = query.get('afterSeq');
         const beforeSeq = query.get('beforeSeq');
+        const changedAfter = query.get('changedAfter');
+        if (changedAfter !== null && supportsChangedAfter) {
+            const changed = rows
+                .filter((r) => (beforeSeq === null || r.seq < Number(beforeSeq))
+                    && (afterSeq === null || r.seq > Number(afterSeq))
+                    && (r.updatedAt ?? r.createdAt) > Number(changedAfter))
+                .sort((a, b) => a.seq - b.seq);
+            return { messages: changed.slice(0, limit), hasMore: changed.length > limit, nextBeforeSeq: null, nextAfterSeq: null, changedAfter: Number(changedAfter) };
+        }
         let selected: ApiMessage[];
         if (afterSeq !== null) {
             selected = rows.filter((r) => r.seq > Number(afterSeq)).sort((a, b) => a.seq - b.seq);
@@ -98,6 +113,8 @@ function olderPage(beforeSeq: number, limit = 50): TranscriptPageRequest {
 }
 
 describe('persistent transcript page cache', () => {
+    beforeEach(() => resetChangedAfterSupportForTests());
+
     it('derives coverage from each page shape', () => {
         expect(coverageOfResponse(`${base}?scope=main`, { messages: [row(9), row(8)], hasMore: true })).toEqual({ lo: 8, hi: Infinity });
         expect(coverageOfResponse(`${base}?scope=main`, { messages: [row(2), row(1)], hasMore: false })).toEqual({ lo: 0, hi: Infinity });
@@ -108,7 +125,7 @@ describe('persistent transcript page cache', () => {
 
     it('replaces rows inside the covered interval and keeps the rest', () => {
         const start = mergeTranscriptPage(null, range(10, 20), { lo: 10, hi: Infinity }, 1);
-        const edited = row(15, 'edited', 999);
+        const edited = row(15, 'edited', at(999));
         const next = mergeTranscriptPage(start, [edited, ...range(16, 22).slice(1)], { lo: 15, hi: Infinity }, 2);
         expect(next.lo).toBe(10);
         expect(next.hi).toBe(22);
@@ -150,8 +167,11 @@ describe('persistent transcript page cache', () => {
 
         server.setRows([...server.rows(), ...range(301, 305)]);
         const second = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
-        expect(server.requests).toHaveLength(2);
-        expect(server.requests[1]).toContain(`afterSeq=${300 - REVALIDATE_TAIL_ROWS}`);
+        expect(server.requests).toHaveLength(3);
+        expect(server.requests[1]).toContain(`beforeSeq=${300 - REVALIDATE_TAIL_ROWS + 1}`);
+        expect(server.requests[1]).toContain('afterSeq=250');
+        expect(server.requests[1]).toContain('changedAfter=');
+        expect(server.requests[2]).toContain(`afterSeq=${300 - REVALIDATE_TAIL_ROWS}`);
         expect(second.messages.map((r) => r.seq)).toEqual(range(256, 305).reverse().map((r) => r.seq));
         expect(second.hasMore).toBe(true);
         expect(second.nextBeforeSeq).toBe(256);
@@ -162,7 +182,7 @@ describe('persistent transcript page cache', () => {
         const store = memoryStore();
         const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
         await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
-        server.setRows(server.rows().map((r) => (r.seq === 95 ? row(95, 'edited', 500) : r)));
+        server.setRows(server.rows().map((r) => (r.seq === 95 ? row(95, 'edited', at(500)) : r)));
         const again = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
         expect(again.messages.find((r) => r.seq === 95)?.content).toEqual(row(95, 'edited').content);
     });
@@ -222,11 +242,115 @@ describe('persistent transcript page cache', () => {
         await fetchTranscriptPageWithCache({
             sessionId: 's1', purpose: 'initial', page: initialPage(), store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork,
         });
-        await noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: row(3, 'live', 50) });
-        await noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: row(99, 'unknown', 50) });
+        await noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: row(3, 'live', at(50)) });
+        await noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: row(99, 'unknown', at(50)) });
         const record = [...store.records.values()][0]!;
         expect(record.rows.find((r) => r.seq === 3)?.content).toEqual(row(3, 'live').content);
         expect(record.rows.some((r) => r.seq === 99)).toBe(false);
         expect(record.hi).toBe(10);
+    });
+
+    it('picks up an edit below the revalidated tail made while the app was closed', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+
+        // Row 210 (far below the tail) is edited, then 40 new rows arrive.
+        server.setRows([...server.rows().map((r) => (r.seq === 210 ? row(210, 'edited-210', at(400)) : r)), ...range(301, 340)]);
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        const before = server.requests.length;
+        const older = await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(before);
+        expect(older.messages.find((r) => r.seq === 210)?.content).toEqual(row(210, 'edited-210').content);
+
+        // A second reopen with nothing new asks only for edits after the newest one it saw.
+        const reopenStart = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        const changedRequest = server.requests.slice(reopenStart).find((path) => path.includes('changedAfter='))!;
+        expect(Number(new URLSearchParams(changedRequest.split('?')[1]).get('changedAfter'))).toBeGreaterThanOrEqual(at(340) - 5 * 60_000);
+    });
+
+    it('drops the device copy when the server ignores changedAfter, and stops asking', async () => {
+        const server = fakeServer(range(1, 300), { supportsChangedAfter: false });
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        server.setRows(server.rows().map((r) => (r.seq === 260 ? row(260, 'edited-260', at(400)) : r)));
+
+        const second = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(second.messages.find((r) => r.seq === 260)?.content).toEqual(row(260, 'edited-260').content);
+        expect(server.requests[server.requests.length - 1]).toBe(initialPage().requestPath);
+
+        const third = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(server.requests.slice(third)).toEqual([initialPage().requestPath]);
+    });
+
+    it('pages through many edited rows and keeps the device copy', async () => {
+        const server = fakeServer(range(1, 600));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(500) });
+        server.setRows(server.rows().map((r) => row(r.seq, `re-${r.seq}`, at(5000))));
+        const count = server.requests.length;
+        const page = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(500) });
+        expect(page.messages.every((r) => (r.content as { c: string }).c.startsWith('re-'))).toBe(true);
+        const sent = server.requests.slice(count);
+        expect(sent.filter((p) => p.includes('changedAfter='))).toHaveLength(3);
+        expect(sent).not.toContain(initialPage(500).requestPath);
+    });
+
+    it('refetches instead of patching when too many rows changed', async () => {
+        const server = fakeServer(range(1, 1200));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(500) });
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(701, 500) });
+        expect([...store.records.values()][0]!.rows.length).toBe(1000);
+        server.setRows(server.rows().map((r) => row(r.seq, `re-${r.seq}`, at(5000))));
+        const page = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(500) });
+        expect(page.messages.every((r) => (r.content as { c: string }).c.startsWith('re-'))).toBe(true);
+        expect(server.requests[server.requests.length - 1]).toBe(initialPage(500).requestPath);
+    });
+
+    it('ignores a corrupted or unmarked record and refetches', async () => {
+        const server = fakeServer(range(1, 100));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        const key = [...store.records.keys()][0]!;
+
+        const good = store.records.get(key)!;
+        store.records.set(key, { ...good, rows: [...good.rows, { id: 7 } as unknown as ApiMessage] });
+        const afterCorrupt = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(afterCorrupt.messages).toHaveLength(50);
+        expect(server.requests[server.requests.length - 1]).toBe(initialPage().requestPath);
+        expect(store.records.get(key)!.rows.every((r) => typeof r.id === 'string')).toBe(true);
+
+        const { changedAt: _dropped, ...unmarked } = store.records.get(key)!;
+        store.records.set(key, unmarked);
+        const count = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(server.requests.slice(count)).toEqual([initialPage().requestPath]);
+        expect(store.records.get(key)!.changedAt).toBe(at(100));
+    });
+
+    it('keeps the catch-up pages when too much is new and stays usable afterwards', async () => {
+        const server = fakeServer(range(1, 100));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        server.setRows(range(1, 420));
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        const record = [...store.records.values()][0]!;
+        // 51..420 stays one contiguous stretch: the two catch-up pages plus the latest page.
+        expect(record.lo).toBe(51);
+        expect(record.rows.map((r) => r.seq)).toEqual(range(51, 420).map((r) => r.seq));
+
+        const count = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(server.requests.slice(count).every((path) => path.includes('changedAfter=') || path.includes('afterSeq='))).toBe(true);
     });
 });

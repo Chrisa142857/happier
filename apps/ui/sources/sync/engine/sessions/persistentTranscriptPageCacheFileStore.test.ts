@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest';
 import type { ApiMessage, ApiSessionMessagesResponse } from '@/sync/api/types/apiTypes';
 
 import {
+    buildTranscriptStreamCacheKey,
     fetchTranscriptPageWithCache,
+    forgetSessionTranscriptRows,
     mergeTranscriptPage,
     type TranscriptPageRequest,
 } from './persistentTranscriptPageCache';
@@ -112,6 +114,12 @@ function fakeServer(rows: ApiMessage[]) {
             const query = new URLSearchParams(page.requestPath.split('?')[1] ?? '');
             const limit = Number(query.get('limit') ?? 150);
             const afterSeq = query.get('afterSeq');
+            const changedAfter = query.get('changedAfter');
+            if (changedAfter !== null) {
+                const beforeSeq = Number(query.get('beforeSeq') ?? Infinity);
+                const changed = rows.filter((r) => r.seq < beforeSeq && r.seq > Number(afterSeq ?? -1) && (r.updatedAt ?? 0) > Number(changedAfter));
+                return { messages: changed.slice(0, limit), hasMore: changed.length > limit, nextBeforeSeq: null, nextAfterSeq: null, changedAfter: Number(changedAfter) };
+            }
             const selected = afterSeq !== null
                 ? rows.filter((r) => r.seq > Number(afterSeq)).sort((a, b) => a.seq - b.seq)
                 : rows.slice().sort((a, b) => b.seq - a.seq);
@@ -191,8 +199,33 @@ describe('file-backed transcript cache store (native)', () => {
         expect(stored).toContain('"t":"encrypted"');
 
         const second = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage });
-        expect(server.requests[1]).toContain('afterSeq=276');
+        expect(server.requests[1]).toContain('changedAfter=');
+        expect(server.requests[2]).toContain('afterSeq=276');
         expect(second.messages).toHaveLength(50);
         expect(second.messages[0]?.seq).toBe(300);
+    });
+
+    it('removes every stream of a deleted session and keeps the others', async () => {
+        const fs = memoryFs();
+        const store = createFileTranscriptPageCacheStore({ fs, maxStreams: 10 });
+        const keyA = buildTranscriptStreamCacheKey({ scopeKey: 'scope', sessionId: 's1', scope: 'main' });
+        const keyB = buildTranscriptStreamCacheKey({ scopeKey: 'scope', sessionId: 's1', scope: 'sidechain', sidechainId: 'x' });
+        const keyC = buildTranscriptStreamCacheKey({ scopeKey: 'scope', sessionId: 's11', scope: 'main' });
+        for (const key of [keyA, keyB, keyC]) {
+            await store.update(key, () => mergeTranscriptPage(null, [row(1)], { lo: 0, hi: Infinity }, 0));
+        }
+        await forgetSessionTranscriptRows(store, 's1');
+        expect(await store.read(keyA)).toBeNull();
+        expect(await store.read(keyB)).toBeNull();
+        expect(await store.read(keyC)).not.toBeNull();
+        expect(fs.files.size).toBe(2);
+    });
+
+    it('reads an index written by the first version of this store', async () => {
+        const fs = memoryFs();
+        fs.files.set('index.json', JSON.stringify({ [transcriptCacheFileName('old')]: 5 }));
+        const store = createFileTranscriptPageCacheStore({ fs, maxStreams: 1, now: () => 10 });
+        await store.update('new', () => mergeTranscriptPage(null, [row(1)], { lo: 0, hi: Infinity }, 0));
+        expect(JSON.parse(fs.files.get('index.json')!)).toEqual({ [transcriptCacheFileName('new')]: [10, 'new'] });
     });
 });

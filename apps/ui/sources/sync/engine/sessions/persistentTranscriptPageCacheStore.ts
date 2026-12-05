@@ -72,6 +72,17 @@ const browserTranscriptPageCacheStore: TranscriptPageCacheStore = {
         });
         if (changed) await touchIndex(key, true).catch(() => undefined);
     },
+    removeWhere: async (matches) => {
+        const removed = await updateBrowserRecord(INDEX_KEY, (raw) => {
+            const index = parseIndex(raw);
+            const drop = Object.keys(index).filter(matches);
+            for (const key of drop) delete index[key];
+            return { value: JSON.stringify(index), result: drop };
+        });
+        for (const key of removed) {
+            await deleteBrowserRecord(RECORD_PREFIX + key).catch(() => undefined);
+        }
+    },
 };
 
 let nativeStore: TranscriptPageCacheStore | null | undefined;

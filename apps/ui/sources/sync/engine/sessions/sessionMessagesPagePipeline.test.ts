@@ -5,6 +5,12 @@ import { syncPerformanceTelemetry } from '@/sync/runtime/syncPerformanceTelemetr
 import type { NormalizedMessage } from '@/sync/typesRaw';
 
 import { runSessionMessagesPagePipeline } from './sessionMessagesPagePipeline';
+import {
+    buildTranscriptStreamCacheKey,
+    mergeTranscriptPage,
+    type TranscriptPageCacheRecordV1,
+    type TranscriptPageCacheStore,
+} from './persistentTranscriptPageCache';
 
 function buildEncryptedApiMessage(params: {
     id: string;
@@ -343,5 +349,55 @@ describe('runSessionMessagesPagePipeline', () => {
         });
 
         expect(onTaskLifecycleEvent).not.toHaveBeenCalled();
+    });
+
+    it('drops device-kept rows that no longer decrypt and answers the page from the server', async () => {
+        const server = Array.from({ length: 30 }, (_, index) => buildEncryptedApiMessage({ id: `m${index + 1}`, seq: index + 1 }));
+        // The device copy of rows 1..6 was written under a key that no longer works.
+        const stale = server.map((message) => (message.seq <= 6 ? { ...message, content: { t: 'encrypted' as const, c: 'old-key' } } : message));
+        const key = buildTranscriptStreamCacheKey({ scopeKey: 'scope', sessionId: 's1', scope: 'main' });
+        const records = new Map<string, TranscriptPageCacheRecordV1>();
+        records.set(key, { ...mergeTranscriptPage(null, stale, { lo: 0, hi: Infinity }, 0), changedAt: 10_000 });
+        const store: TranscriptPageCacheStore = {
+            read: async (k) => structuredClone(records.get(k) ?? null),
+            update: async (k, update) => {
+                const next = update(structuredClone(records.get(k) ?? null));
+                if (next) records.set(k, next);
+                else records.delete(k);
+            },
+        };
+        const paths: string[] = [];
+        const request = async (path: string) => {
+            paths.push(path);
+            const query = new URLSearchParams(path.split('?')[1]);
+            if (query.has('changedAfter')) {
+                return new Response(JSON.stringify({ messages: [], hasMore: false, changedAfter: Number(query.get('changedAfter')) }));
+            }
+            if (query.has('afterSeq')) {
+                const after = Number(query.get('afterSeq'));
+                return new Response(JSON.stringify({ messages: server.filter((m) => m.seq > after), hasMore: false }));
+            }
+            return new Response(JSON.stringify({ messages: server.slice().reverse(), hasMore: false }));
+        };
+        const decryptMessages = async (messages: ApiMessage[]) => messages.map((message) => (
+            (message.content as { c: string }).c === 'old-key' ? null : buildTextContent(message)
+        ));
+
+        const result = await runSessionMessagesPagePipeline({
+            sessionId: 's1',
+            purpose: 'initial',
+            page: { direction: 'initial', requestPath: '/v1/sessions/s1/messages?scope=main', scope: 'main' },
+            lifecyclePolicy: 'suppress',
+            getSessionEncryption: () => ({ decryptMessages }),
+            request,
+            sessionReceivedMessages: new Map<string, Map<string, number>>(),
+            applyMessages: () => {},
+            log: { log: () => {} },
+            transcriptPageCache: { store, scopeKey: 'scope' },
+        });
+
+        expect(result.applied).toBe(30);
+        expect(paths[paths.length - 1]).toBe('/v1/sessions/s1/messages?scope=main');
+        expect(records.has(key)).toBe(false);
     });
 });

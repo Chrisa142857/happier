@@ -41,11 +41,20 @@ function parseStored(raw: string | null, key: string): TranscriptPageCacheRecord
     }
 }
 
-function parseIndex(raw: string | null): Record<string, number> {
+/** Index entry per file: last use time and the stream key (to find a session's files). */
+type IndexEntry = readonly [usedAt: number, key: string | null];
+
+function parseIndex(raw: string | null): Record<string, IndexEntry> {
     if (raw === null) return {};
     try {
         const parsed = JSON.parse(raw) as unknown;
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, number> : {};
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+        const out: Record<string, IndexEntry> = {};
+        for (const [name, value] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof value === 'number') out[name] = [value, null];
+            else if (Array.isArray(value) && typeof value[0] === 'number') out[name] = [value[0], typeof value[1] === 'string' ? value[1] : null];
+        }
+        return out;
     } catch {
         return {};
     }
@@ -71,10 +80,10 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
         return next;
     };
 
-    const touchIndex = (name: string) => serialize(INDEX_FILE, async () => {
+    const touchIndex = (name: string, key: string) => serialize(INDEX_FILE, async () => {
         const index = parseIndex(await fs.readText(INDEX_FILE));
-        index[name] = now();
-        const entries = Object.entries(index).sort((left, right) => right[1] - left[1]);
+        index[name] = [now(), key];
+        const entries = Object.entries(index).sort((left, right) => right[1][0] - left[1][0]);
         const dropped = entries.slice(maxStreams).map(([droppedName]) => droppedName);
         await fs.writeText(INDEX_FILE, JSON.stringify(Object.fromEntries(entries.slice(0, maxStreams))));
         return dropped;
@@ -96,9 +105,25 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
                 return true;
             });
             if (!changed) return;
-            const dropped = await touchIndex(name);
+            const dropped = await touchIndex(name, key);
             for (const droppedName of dropped) {
                 await serialize(droppedName, () => fs.remove(droppedName)).catch(() => undefined);
+            }
+        },
+        removeWhere: async (matches) => {
+            const removed = await serialize(INDEX_FILE, async () => {
+                const index = parseIndex(await fs.readText(INDEX_FILE));
+                const drop: string[] = [];
+                for (const [name, entry] of Object.entries(index)) {
+                    if (entry[1] !== null && matches(entry[1])) drop.push(name);
+                }
+                if (drop.length === 0) return drop;
+                for (const name of drop) delete index[name];
+                await fs.writeText(INDEX_FILE, JSON.stringify(index));
+                return drop;
+            });
+            for (const name of removed) {
+                await serialize(name, () => fs.remove(name)).catch(() => undefined);
             }
         },
     };
