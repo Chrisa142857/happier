@@ -18,6 +18,8 @@ import {
 } from "@happier-dev/protocol";
 import { validateCurrentMachineSocket } from "@/app/machines/validateCurrentMachineSocket";
 import { readHappierSocketData } from "./socketData";
+import type { ClientConnection } from "@/app/events/eventPayloadTypes";
+import { isEgressSavingsEnabled } from "@/app/monitoring/egressSavings";
 
 function readAuthenticatedMachineId(socket: Socket): string | null {
     const clientType = typeof (socket.data as any)?.clientType === 'string'
@@ -62,7 +64,7 @@ function resolveMachineMetadataTarget(
     return { ok: false, message: 'User- or machine-scoped socket required' };
 }
 
-export function machineUpdateHandler(userId: string, socket: Socket) {
+export function machineUpdateHandler(userId: string, socket: Socket, connection?: ClientConnection) {
     socket.on('machine-alive', async (data: {
         machineId?: string;
         time: number;
@@ -267,7 +269,9 @@ export function machineUpdateHandler(userId: string, socket: Socket) {
                     eventRouter.emitUpdate({
                         userId,
                         payload: updatePayload,
-                        recipientFilter: { type: 'machine-scoped-only', machineId }
+                        recipientFilter: { type: 'machine-scoped-only', machineId },
+                        // The sender applies the same value from the ack, so the echo is wasted egress.
+                        skipSenderConnection: isEgressSavingsEnabled() ? connection : undefined,
                     });
                     callback?.({ result: 'success', version: expectedVersion + 1, metadata });
                 });
@@ -375,7 +379,9 @@ export function machineUpdateHandler(userId: string, socket: Socket) {
                     eventRouter.emitUpdate({
                         userId,
                         payload: updatePayload,
-                        recipientFilter: { type: 'machine-scoped-only', machineId }
+                        recipientFilter: { type: 'machine-scoped-only', machineId },
+                        // The sender applies the same value from the ack, so the echo is wasted egress.
+                        skipSenderConnection: isEgressSavingsEnabled() ? connection : undefined,
                     });
                     callback?.({ result: 'success', version: expectedVersion + 1, daemonState });
                 });
