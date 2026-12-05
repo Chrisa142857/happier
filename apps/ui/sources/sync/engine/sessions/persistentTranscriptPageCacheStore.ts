@@ -1,0 +1,84 @@
+import { Platform } from 'react-native';
+
+import { getActiveServerAccountScope } from '@/sync/domains/scope/activeServerAccountScope';
+import { serverAccountScopeKeySuffix } from '@/sync/domains/scope/serverAccountScope';
+import { deleteBrowserRecord, readBrowserRecord, updateBrowserRecord } from '@/sync/domains/state/browserRecordStorage';
+
+import type { TranscriptPageCacheRecordV1, TranscriptPageCacheStore } from './persistentTranscriptPageCache';
+
+const RECORD_PREFIX = 'transcript-page-cache:v1:';
+const INDEX_KEY = 'transcript-page-cache:v1-index';
+/** Most streams kept on one device; the least recently used are dropped first. */
+export const MAX_CACHED_STREAMS = 60;
+/** `localStorage.setItem('happier.transcriptPageCache', '0')` turns the cache off on this browser. */
+const DISABLE_FLAG = 'happier.transcriptPageCache';
+
+function isDisabledByFlag(): boolean {
+    try {
+        return typeof localStorage !== 'undefined' && localStorage.getItem(DISABLE_FLAG) === '0';
+    } catch {
+        return false;
+    }
+}
+
+function parseRecord(raw: string | undefined): TranscriptPageCacheRecordV1 | null {
+    if (raw === undefined) return null;
+    try {
+        const parsed = JSON.parse(raw) as TranscriptPageCacheRecordV1;
+        return parsed && parsed.v === 1 && Array.isArray(parsed.rows) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+function parseIndex(raw: string | undefined): Record<string, number> {
+    if (raw === undefined) return {};
+    try {
+        const parsed = JSON.parse(raw) as unknown;
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, number> : {};
+    } catch {
+        return {};
+    }
+}
+
+async function touchIndex(key: string, present: boolean): Promise<void> {
+    const evicted = await updateBrowserRecord(INDEX_KEY, (raw) => {
+        const index = parseIndex(raw);
+        if (present) index[key] = Date.now();
+        else delete index[key];
+        const entries = Object.entries(index).sort((left, right) => right[1] - left[1]);
+        const keep = entries.slice(0, MAX_CACHED_STREAMS);
+        const drop = entries.slice(MAX_CACHED_STREAMS).map(([droppedKey]) => droppedKey);
+        return { value: JSON.stringify(Object.fromEntries(keep)), result: drop };
+    });
+    for (const droppedKey of evicted) {
+        await deleteBrowserRecord(RECORD_PREFIX + droppedKey).catch(() => undefined);
+    }
+}
+
+const browserTranscriptPageCacheStore: TranscriptPageCacheStore = {
+    read: async (key) => parseRecord(await readBrowserRecord(RECORD_PREFIX + key)),
+    update: async (key, update) => {
+        const changed = await updateBrowserRecord(RECORD_PREFIX + key, (raw) => {
+            const current = parseRecord(raw);
+            const next = update(current);
+            if (next === current) return { value: raw, result: false };
+            return { value: next ? JSON.stringify(next) : undefined, result: true };
+        });
+        if (changed) await touchIndex(key, true).catch(() => undefined);
+    },
+};
+
+/** IndexedDB on web. Native builds keep fetching from the network for now. */
+export function resolveTranscriptPageCacheStore(): TranscriptPageCacheStore | null {
+    if (Platform.OS !== 'web') return null;
+    if (typeof indexedDB === 'undefined') return null;
+    if (isDisabledByFlag()) return null;
+    return browserTranscriptPageCacheStore;
+}
+
+/** Rows are kept per server and account, so a different sign-in never sees them. */
+export function resolveTranscriptPageCacheScopeKey(): string | null {
+    const scope = getActiveServerAccountScope();
+    return scope ? serverAccountScopeKeySuffix(scope) : null;
+}
