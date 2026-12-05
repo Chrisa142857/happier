@@ -7,6 +7,8 @@ import {
 } from "@happier-dev/protocol";
 import { Server, Socket } from "socket.io";
 import { log } from "@/utils/logging/log";
+import { trackSocketEgress } from "@/app/monitoring/egressAccounting";
+import { resolveSocketPerMessageDeflateOptions } from "./socket/socketPerMessageDeflate";
 import { auth } from "@/app/auth/auth";
 import { decrementWebSocketConnection, incrementWebSocketConnection, websocketEventsCounter } from "../monitoring/metrics2";
 import { enforceLoginEligibility } from "@/app/auth/enforceLoginEligibility";
@@ -120,7 +122,8 @@ export function startSocket(app: Fastify) {
         allowUpgrades: true,
         upgradeTimeout: 10000,
         connectTimeout: 20000,
-        serveClient: false // Don't serve the client files
+        serveClient: false, // Don't serve the client files
+        ...resolveSocketPerMessageDeflateOptions(process.env),
     });
 
     let plannedSocketShutdownStarted = false;
@@ -334,6 +337,7 @@ export function startSocket(app: Fastify) {
             };
         }
         eventRouter.addConnection(userId, connection);
+        trackSocketEgress(socket, { clientType: metadata.clientType, userAgent });
         incrementWebSocketConnection(connection.connectionType);
 
         // Join Socket.IO rooms for multi-process fanout.

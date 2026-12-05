@@ -1,0 +1,232 @@
+import { describe, expect, it } from 'vitest';
+
+import type { ApiMessage, ApiSessionMessagesResponse } from '@/sync/api/types/apiTypes';
+
+import {
+    coverageOfResponse,
+    fetchTranscriptPageWithCache,
+    mergeTranscriptPage,
+    noteLiveTranscriptRow,
+    readDescendingPageFromCache,
+    REVALIDATE_TAIL_ROWS,
+    type TranscriptPageCacheRecordV1,
+    type TranscriptPageCacheStore,
+    type TranscriptPageRequest,
+} from './persistentTranscriptPageCache';
+
+function row(seq: number, text = `m${seq}`, updatedAt = seq): ApiMessage {
+    return {
+        id: `id-${seq}`,
+        seq,
+        localId: null,
+        sidechainId: null,
+        content: { t: 'encrypted', c: text } as ApiMessage['content'],
+        createdAt: seq,
+        updatedAt,
+    };
+}
+
+function memoryStore(): TranscriptPageCacheStore & { records: Map<string, TranscriptPageCacheRecordV1> } {
+    const records = new Map<string, TranscriptPageCacheRecordV1>();
+    return {
+        records,
+        read: async (key) => structuredClone(records.get(key) ?? null),
+        update: async (key, update) => {
+            const next = update(structuredClone(records.get(key) ?? null));
+            if (next) records.set(key, structuredClone(next));
+            else records.delete(key);
+        },
+    };
+}
+
+/** A fake server holding rows 1..n of the main stream, with the real paging rules. */
+function fakeServer(initialRows: ApiMessage[]) {
+    let rows = initialRows.slice();
+    const requests: string[] = [];
+    const fetchNetwork = async (page: TranscriptPageRequest): Promise<ApiSessionMessagesResponse> => {
+        requests.push(page.requestPath);
+        const query = new URLSearchParams(page.requestPath.split('?')[1] ?? '');
+        const limit = Number(query.get('limit') ?? 150);
+        const afterSeq = query.get('afterSeq');
+        const beforeSeq = query.get('beforeSeq');
+        let selected: ApiMessage[];
+        if (afterSeq !== null) {
+            selected = rows.filter((r) => r.seq > Number(afterSeq)).sort((a, b) => a.seq - b.seq);
+        } else {
+            selected = rows
+                .filter((r) => beforeSeq === null || r.seq < Number(beforeSeq))
+                .sort((a, b) => b.seq - a.seq);
+        }
+        const hasMore = selected.length > limit;
+        const messages = selected.slice(0, limit);
+        const last = messages[messages.length - 1];
+        return {
+            messages,
+            hasMore,
+            nextBeforeSeq: afterSeq === null && hasMore && last ? last.seq : null,
+            nextAfterSeq: afterSeq !== null && hasMore && last ? last.seq : null,
+        };
+    };
+    return {
+        fetchNetwork,
+        requests,
+        setRows: (next: ApiMessage[]) => { rows = next; },
+        rows: () => rows,
+    };
+}
+
+function range(from: number, to: number): ApiMessage[] {
+    const out: ApiMessage[] = [];
+    for (let seq = from; seq <= to; seq += 1) out.push(row(seq));
+    return out;
+}
+
+const base = '/v1/sessions/s1/messages';
+
+function initialPage(limit = 50): TranscriptPageRequest {
+    return { direction: 'initial', requestPath: `${base}?scope=main&limit=${limit}`, scope: 'main' };
+}
+
+function olderPage(beforeSeq: number, limit = 50): TranscriptPageRequest {
+    return {
+        direction: 'older',
+        requestPath: `${base}?scope=main&limit=${limit}&beforeSeq=${beforeSeq}`,
+        scope: 'main',
+        beforeSeq,
+        limit,
+    };
+}
+
+describe('persistent transcript page cache', () => {
+    it('derives coverage from each page shape', () => {
+        expect(coverageOfResponse(`${base}?scope=main`, { messages: [row(9), row(8)], hasMore: true })).toEqual({ lo: 8, hi: Infinity });
+        expect(coverageOfResponse(`${base}?scope=main`, { messages: [row(2), row(1)], hasMore: false })).toEqual({ lo: 0, hi: Infinity });
+        expect(coverageOfResponse(`${base}?scope=main&beforeSeq=8`, { messages: [row(7)], hasMore: true })).toEqual({ lo: 7, hi: 7 });
+        expect(coverageOfResponse(`${base}?scope=main&afterSeq=3`, { messages: [row(4), row(5)], hasMore: true })).toEqual({ lo: 4, hi: 5 });
+        expect(coverageOfResponse(`${base}?scope=main&afterSeq=3`, { messages: [], hasMore: false })).toEqual({ lo: 4, hi: Infinity });
+    });
+
+    it('replaces rows inside the covered interval and keeps the rest', () => {
+        const start = mergeTranscriptPage(null, range(10, 20), { lo: 10, hi: Infinity }, 1);
+        const edited = row(15, 'edited', 999);
+        const next = mergeTranscriptPage(start, [edited, ...range(16, 22).slice(1)], { lo: 15, hi: Infinity }, 2);
+        expect(next.lo).toBe(10);
+        expect(next.hi).toBe(22);
+        expect(next.rows.find((r) => r.seq === 15)?.content).toEqual(edited.content);
+        expect(next.rows.map((r) => r.seq)).toEqual([10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22]);
+    });
+
+    it('starts a new record when a page is not contiguous with the cache', () => {
+        const start = mergeTranscriptPage(null, range(100, 110), { lo: 100, hi: Infinity }, 1);
+        const next = mergeTranscriptPage(start, range(10, 20), { lo: 10, hi: 20 }, 2);
+        expect(next.lo).toBe(10);
+        expect(next.hi).toBe(20);
+        expect(next.rows).toHaveLength(11);
+    });
+
+    it('builds a descending page only when the cache proves it complete', () => {
+        const record = mergeTranscriptPage(null, range(51, 100), { lo: 51, hi: Infinity }, 1);
+        const page = readDescendingPageFromCache(record, Infinity, 20);
+        expect(page?.messages.map((r) => r.seq)[0]).toBe(100);
+        expect(page?.messages).toHaveLength(20);
+        expect(page?.hasMore).toBe(true);
+        expect(page?.nextBeforeSeq).toBe(81);
+        expect(readDescendingPageFromCache(record, 60, 20)).toBeNull();
+        const fromStart = mergeTranscriptPage(null, range(1, 10), { lo: 0, hi: Infinity }, 1);
+        const tail = readDescendingPageFromCache(fromStart, 5, 20);
+        expect(tail?.messages.map((r) => r.seq)).toEqual([4, 3, 2, 1]);
+        expect(tail?.hasMore).toBe(false);
+        expect(tail?.nextBeforeSeq).toBeNull();
+    });
+
+    it('reopening a session fetches only the revalidated tail and new rows', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+
+        const first = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(first.messages).toHaveLength(50);
+        expect(server.requests).toHaveLength(1);
+
+        server.setRows([...server.rows(), ...range(301, 305)]);
+        const second = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(server.requests).toHaveLength(2);
+        expect(server.requests[1]).toContain(`afterSeq=${300 - REVALIDATE_TAIL_ROWS}`);
+        expect(second.messages.map((r) => r.seq)).toEqual(range(256, 305).reverse().map((r) => r.seq));
+        expect(second.hasMore).toBe(true);
+        expect(second.nextBeforeSeq).toBe(256);
+    });
+
+    it('picks up an in-place edit inside the revalidated tail', async () => {
+        const server = fakeServer(range(1, 100));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        server.setRows(server.rows().map((r) => (r.seq === 95 ? row(95, 'edited', 500) : r)));
+        const again = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(again.messages.find((r) => r.seq === 95)?.content).toEqual(row(95, 'edited').content);
+    });
+
+    it('serves older pages from the cache once they were fetched', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect(server.requests).toHaveLength(2);
+
+        const cached = await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect(server.requests).toHaveLength(2);
+        expect(cached.messages.map((r) => r.seq)[0]).toBe(250);
+        expect(cached.messages).toHaveLength(50);
+        expect(cached.nextBeforeSeq).toBe(201);
+    });
+
+    it('falls back to one latest page when too much is new', async () => {
+        const server = fakeServer(range(1, 100));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        server.setRows(range(1, 1000));
+        const page = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(page.messages[0]?.seq).toBe(1000);
+        expect(server.requests[server.requests.length - 1]).toBe(initialPage().requestPath);
+    });
+
+    it('never caches filtered pages and survives a failing store', async () => {
+        const server = fakeServer(range(1, 10));
+        const store = memoryStore();
+        await fetchTranscriptPageWithCache({
+            sessionId: 's1',
+            purpose: 'initial',
+            page: { direction: 'initial', requestPath: `${base}?scope=main&role=user`, scope: 'main' },
+            store,
+            scopeKey: 'scope',
+            fetchNetwork: server.fetchNetwork,
+        });
+        expect(store.records.size).toBe(0);
+
+        const broken: TranscriptPageCacheStore = {
+            read: async () => { throw new Error('boom'); },
+            update: async () => { throw new Error('boom'); },
+        };
+        const page = await fetchTranscriptPageWithCache({
+            sessionId: 's1', purpose: 'initial', page: initialPage(), store: broken, scopeKey: 'scope', fetchNetwork: server.fetchNetwork,
+        });
+        expect(page.messages).toHaveLength(10);
+    });
+
+    it('patches a cached row from a live update without extending coverage', async () => {
+        const server = fakeServer(range(1, 10));
+        const store = memoryStore();
+        await fetchTranscriptPageWithCache({
+            sessionId: 's1', purpose: 'initial', page: initialPage(), store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork,
+        });
+        await noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: row(3, 'live', 50) });
+        await noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: row(99, 'unknown', 50) });
+        const record = [...store.records.values()][0]!;
+        expect(record.rows.find((r) => r.seq === 3)?.content).toEqual(row(3, 'live').content);
+        expect(record.rows.some((r) => r.seq === 99)).toBe(false);
+        expect(record.hi).toBe(10);
+    });
+});

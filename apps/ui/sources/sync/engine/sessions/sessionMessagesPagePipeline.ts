@@ -12,6 +12,15 @@ import { syncPerformanceTelemetry } from '@/sync/runtime/syncPerformanceTelemetr
 import { normalizeRawMessage, type NormalizedMessage } from '@/sync/typesRaw';
 import { applyTranscriptObservationMetadata } from '@/sync/domains/messages/transcriptObservationProvenance';
 import { getTaskLifecycleEventFromRawContent, type TaskLifecycleEvent } from './taskLifecycle';
+import {
+    fetchTranscriptPageWithCache,
+    type TranscriptPageCacheEvent,
+    type TranscriptPageCacheStore,
+} from './persistentTranscriptPageCache';
+import {
+    resolveTranscriptPageCacheScopeKey,
+    resolveTranscriptPageCacheStore,
+} from './persistentTranscriptPageCacheStore';
 
 export type SessionMessagesEncryption = {
     decryptMessages: (messages: ApiMessage[]) => Promise<Array<DecryptedSessionMessage | null>>;
@@ -203,6 +212,18 @@ async function fetchSessionMessagesPageWithTelemetry(params: Readonly<{
     );
 }
 
+function recordTranscriptPageCacheTelemetry(event: TranscriptPageCacheEvent): void {
+    syncPerformanceTelemetry.count('sync.sessions.messages.localCache', messagePageTelemetryFields(event.purpose, {
+        served: event.kind === 'served' ? 1 : 0,
+        revalidated: event.kind === 'revalidated' ? 1 : 0,
+        miss: event.kind === 'miss' ? 1 : 0,
+        stored: event.kind === 'stored' ? 1 : 0,
+        error: event.kind === 'error' ? 1 : 0,
+        rowsFromCache: event.rowsFromCache ?? 0,
+        rowsFromNetwork: event.rowsFromNetwork ?? 0,
+    }));
+}
+
 function recordMessagePageTelemetry(purpose: MessagePagePurpose, fetched: number): void {
     syncPerformanceTelemetry.count('sync.sessions.messages.page', messagePageTelemetryFields(purpose, { fetched }));
 }
@@ -363,6 +384,8 @@ export async function runSessionMessagesPagePipeline(params: {
     onMessagesPage?: (page: ApiSessionMessagesResponse) => void;
     onNormalizedMessages?: (messages: NormalizedMessage[]) => void;
     log: { log: (message: string) => void };
+    /** Device-local row cache. Omit to use the platform default; null turns it off. */
+    transcriptPageCache?: Readonly<{ store: TranscriptPageCacheStore | null; scopeKey: string | null }> | null;
 } & SessionMessagesPageOptions): Promise<SessionMessagesPagePipelineResult> {
     if (params.isSessionKnown?.(params.sessionId) === false) {
         writeSyncDebugLog(params.log, `💬 session message page: Session ${params.sessionId} is not known on this server; skipping page fetch`);
@@ -376,10 +399,21 @@ export async function runSessionMessagesPagePipeline(params: {
         throw new Error(`Session encryption not ready for ${params.sessionId}`);
     }
 
-    const data = await fetchSessionMessagesPageWithTelemetry({
+    const transcriptPageCache = params.transcriptPageCache === undefined
+        ? { store: resolveTranscriptPageCacheStore(), scopeKey: resolveTranscriptPageCacheScopeKey() }
+        : params.transcriptPageCache;
+    const data = await fetchTranscriptPageWithCache({
+        sessionId: params.sessionId,
         purpose: params.purpose,
-        request: params.request,
         page: params.page,
+        store: transcriptPageCache?.store ?? null,
+        scopeKey: transcriptPageCache?.scopeKey ?? null,
+        fetchNetwork: (page) => fetchSessionMessagesPageWithTelemetry({
+            purpose: params.purpose,
+            request: params.request,
+            page,
+        }),
+        onCacheEvent: recordTranscriptPageCacheTelemetry,
     });
     if (params.shouldContinue?.() === false) return skippedPageResult(params.page.direction, 'superseded');
     recordMessagePageTelemetry(params.purpose, data.messages.length);

@@ -20,6 +20,8 @@ import { decideDurableSessionRealtimeRoute } from '@/sync/domains/session/realti
 import { getTaskLifecycleEventFromRawContent, type TaskLifecycleEvent } from './taskLifecycle';
 import { isLegacyMemoryArtifactTranscriptRow } from './legacyMemoryArtifactTranscriptRows';
 import { applyTranscriptObservationMetadata } from '@/sync/domains/messages/transcriptObservationProvenance';
+import { noteLiveTranscriptRow } from './persistentTranscriptPageCache';
+import { resolveTranscriptPageCacheScopeKey, resolveTranscriptPageCacheStore } from './persistentTranscriptPageCacheStore';
 
 type SessionMessageEncryption = {
     decryptMessage: (message: any) => Promise<any>;
@@ -379,6 +381,15 @@ async function handleSessionMessageSocketUpdate(params: HandleSessionMessageSock
         rawMessage?.transcriptObservationProvenance,
     );
     const updateType = inferLifecycle ? 'new-message' : 'message-updated';
+    if (!inferLifecycle && rawMessage && typeof rawMessage.id === 'string' && typeof rawMessage.seq === 'number') {
+        // Keep the device-local transcript cache in step with in-place edits; best effort.
+        void noteLiveTranscriptRow({
+            store: resolveTranscriptPageCacheStore(),
+            scopeKey: resolveTranscriptPageCacheScopeKey(),
+            sessionId,
+            row: rawMessage,
+        }).catch(() => undefined);
+    }
     const prevMaterializedMaxSeq = getSessionMaterializedMaxSeq(sessionId);
     const sessionMessagesLoaded = isSessionMessagesLoaded(sessionId);
     const session = getSession(sessionId);
