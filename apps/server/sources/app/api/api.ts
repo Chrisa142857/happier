@@ -34,6 +34,7 @@ import { billingRoutes } from "@/app/billing/registerBillingRoutes";
 import { V2_SESSION_LIST_SERVER_TIMING_REQUEST_HEADER } from "./routes/session/v2SessionListServerTiming";
 import { resolveApiRateLimitPluginOptions, resolveApiTrustProxy } from "./utils/apiRateLimitPolicy";
 import { enableApiCompression } from "./utils/enableApiCompression";
+import { enableApiEtag } from "./utils/enableApiEtag";
 import { enableHttpEgressAccounting } from "@/app/monitoring/egressAccounting";
 
 export function resolveApiListenHost(env: Record<string, string | undefined>): string {
@@ -111,6 +112,7 @@ export async function startApi() {
     });
     enableContentTypeParsers(app);
     await enableApiCompression(app);
+    enableApiEtag(app);
     enableHttpEgressAccounting(app);
     app.register(import('@fastify/cors'), createApiCorsOptions(process.env));
     app.register(import('@fastify/rate-limit'), resolveApiRateLimitPluginOptions(process.env));

@@ -518,7 +518,7 @@ export function startSocket(app: Fastify) {
             }
         }
         pingHandler(socket);
-        machineUpdateHandler(userId, socket);
+        machineUpdateHandler(userId, socket, connection);
         machineTransferHandler(userId, socket, {
             io,
             serverRoutedTransferEnabled,

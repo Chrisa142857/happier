@@ -21,7 +21,8 @@ function sessionUpdateRoom(userId: string, sessionId: string): string {
     return `session:${sessionId}:${userId}`;
 }
 
-function narrowerSessionInterestRoom(userId: string): string {
+/** Account sockets a CLI session process opens with a session update interest. */
+export function narrowerSessionInterestRoom(userId: string): string {
     return `narrow-session-interest:${userId}`;
 }
 
