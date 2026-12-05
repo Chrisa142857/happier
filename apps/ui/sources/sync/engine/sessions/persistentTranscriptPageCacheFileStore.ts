@@ -1,0 +1,105 @@
+import type { TranscriptPageCacheRecordV1, TranscriptPageCacheStore } from './persistentTranscriptPageCache';
+
+/**
+ * File-backed transcript cache store for the native apps (iOS, Android). One JSON file per
+ * stream plus a small index used to drop the least recently used streams. Rows are written as
+ * the server sent them, so an E2EE session's content stays ciphertext on disk.
+ *
+ * The file system is injected so the store can be tested without a device.
+ */
+export type TranscriptCacheFileSystem = Readonly<{
+    readText: (name: string) => Promise<string | null>;
+    writeText: (name: string, text: string) => Promise<void>;
+    remove: (name: string) => Promise<void>;
+}>;
+
+type StoredFileV1 = Readonly<{ key: string; record: TranscriptPageCacheRecordV1 }>;
+
+const INDEX_FILE = 'index.json';
+
+/** FNV-1a, two 32-bit lanes; the full key is stored in the file and checked on read. */
+export function transcriptCacheFileName(key: string): string {
+    let a = 0x811c9dc5;
+    let b = 0x01000193 ^ key.length;
+    for (let i = 0; i < key.length; i += 1) {
+        const c = key.charCodeAt(i);
+        a = Math.imul(a ^ c, 0x01000193) >>> 0;
+        b = Math.imul(b ^ c, 0x5bd1e995) >>> 0;
+    }
+    return `t-${a.toString(16).padStart(8, '0')}${b.toString(16).padStart(8, '0')}.json`;
+}
+
+function parseStored(raw: string | null, key: string): TranscriptPageCacheRecordV1 | null {
+    if (raw === null) return null;
+    try {
+        const parsed = JSON.parse(raw) as StoredFileV1;
+        if (!parsed || parsed.key !== key) return null;
+        const record = parsed.record;
+        return record && record.v === 1 && Array.isArray(record.rows) ? record : null;
+    } catch {
+        return null;
+    }
+}
+
+function parseIndex(raw: string | null): Record<string, number> {
+    if (raw === null) return {};
+    try {
+        const parsed = JSON.parse(raw) as unknown;
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, number> : {};
+    } catch {
+        return {};
+    }
+}
+
+export function createFileTranscriptPageCacheStore(params: Readonly<{
+    fs: TranscriptCacheFileSystem;
+    maxStreams: number;
+    now?: () => number;
+}>): TranscriptPageCacheStore {
+    const { fs, maxStreams } = params;
+    const now = params.now ?? Date.now;
+    // One JS thread, but reads and writes are async: chain operations per file so an update
+    // always sees the result of the previous one.
+    const chains = new Map<string, Promise<unknown>>();
+    const serialize = <T>(name: string, run: () => Promise<T>): Promise<T> => {
+        const previous = chains.get(name) ?? Promise.resolve();
+        const next = previous.catch(() => undefined).then(run);
+        chains.set(name, next);
+        void next.finally(() => {
+            if (chains.get(name) === next) chains.delete(name);
+        }).catch(() => undefined);
+        return next;
+    };
+
+    const touchIndex = (name: string) => serialize(INDEX_FILE, async () => {
+        const index = parseIndex(await fs.readText(INDEX_FILE));
+        index[name] = now();
+        const entries = Object.entries(index).sort((left, right) => right[1] - left[1]);
+        const dropped = entries.slice(maxStreams).map(([droppedName]) => droppedName);
+        await fs.writeText(INDEX_FILE, JSON.stringify(Object.fromEntries(entries.slice(0, maxStreams))));
+        return dropped;
+    });
+
+    return {
+        read: async (key) => {
+            const name = transcriptCacheFileName(key);
+            return serialize(name, async () => parseStored(await fs.readText(name), key));
+        },
+        update: async (key, update) => {
+            const name = transcriptCacheFileName(key);
+            const changed = await serialize(name, async () => {
+                const current = parseStored(await fs.readText(name), key);
+                const next = update(current);
+                if (next === current) return false;
+                if (next === null) await fs.remove(name);
+                else await fs.writeText(name, JSON.stringify({ key, record: next } satisfies StoredFileV1));
+                return true;
+            });
+            if (!changed) return;
+            const dropped = await touchIndex(name);
+            for (const droppedName of dropped) {
+                await serialize(droppedName, () => fs.remove(droppedName)).catch(() => undefined);
+            }
+        },
+    };
+}

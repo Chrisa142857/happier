@@ -5,12 +5,17 @@ import { serverAccountScopeKeySuffix } from '@/sync/domains/scope/serverAccountS
 import { deleteBrowserRecord, readBrowserRecord, updateBrowserRecord } from '@/sync/domains/state/browserRecordStorage';
 
 import type { TranscriptPageCacheRecordV1, TranscriptPageCacheStore } from './persistentTranscriptPageCache';
+import { createFileTranscriptPageCacheStore } from './persistentTranscriptPageCacheFileStore';
+import {
+    createExpoTranscriptCacheFileSystem,
+    MAX_CACHED_STREAMS_NATIVE,
+} from './persistentTranscriptPageCacheNativeFiles';
 
 const RECORD_PREFIX = 'transcript-page-cache:v1:';
 const INDEX_KEY = 'transcript-page-cache:v1-index';
 /** Most streams kept on one device; the least recently used are dropped first. */
 export const MAX_CACHED_STREAMS = 60;
-/** `localStorage.setItem('happier.transcriptPageCache', '0')` turns the cache off on this browser. */
+/** `localStorage.setItem('happier.transcriptPageCache', '0')` turns the cache off on this browser (web only). */
 const DISABLE_FLAG = 'happier.transcriptPageCache';
 
 function isDisabledByFlag(): boolean {
@@ -69,11 +74,21 @@ const browserTranscriptPageCacheStore: TranscriptPageCacheStore = {
     },
 };
 
-/** IndexedDB on web. Native builds keep fetching from the network for now. */
+let nativeStore: TranscriptPageCacheStore | null | undefined;
+
+function resolveNativeStore(): TranscriptPageCacheStore | null {
+    if (nativeStore !== undefined) return nativeStore;
+    const fs = createExpoTranscriptCacheFileSystem();
+    nativeStore = fs ? createFileTranscriptPageCacheStore({ fs, maxStreams: MAX_CACHED_STREAMS_NATIVE }) : null;
+    return nativeStore;
+}
+
+/** IndexedDB on web, one file per stream in the app's documents directory on iOS and Android. */
 export function resolveTranscriptPageCacheStore(): TranscriptPageCacheStore | null {
+    if (isDisabledByFlag()) return null;
+    if (Platform.OS === 'ios' || Platform.OS === 'android') return resolveNativeStore();
     if (Platform.OS !== 'web') return null;
     if (typeof indexedDB === 'undefined') return null;
-    if (isDisabledByFlag()) return null;
     return browserTranscriptPageCacheStore;
 }
 
