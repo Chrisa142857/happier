@@ -225,6 +225,11 @@ export function mergeTranscriptPage(
         && coverage.lo <= current.hi + 1
         && effectiveHi >= current.lo - 1;
 
+    if (!contiguous && current !== null && effectiveHi < current.lo - 1) {
+        // An older page with a gap below the kept rows: keep the newest rows, which every reopen
+        // needs, and leave this page uncached.
+        return current;
+    }
     if (!contiguous) {
         return enforceCaps({
             v: 1,
@@ -540,8 +545,11 @@ export async function fetchTranscriptPageWithCache(
         let next = current;
         if (!next) return next;
         next = patchEditedRows(next, edited);
+        // Another tab or window may have changed the record since it was read. The edit check
+        // only vouches for the rows this flow read, so raise the mark only if it is that record.
+        const sameBase = next.changedAt === recordChangedAt && next.lo >= record.lo;
         for (const fetchedPage of fetchedPages) next = mergeTranscriptPage(next, fetchedPage.rows, fetchedPage.coverage, now());
-        return { ...next, changedAt };
+        return sameBase ? { ...next, changedAt } : next;
     }, onCacheEvent, purpose);
 
     if (!exhausted) {

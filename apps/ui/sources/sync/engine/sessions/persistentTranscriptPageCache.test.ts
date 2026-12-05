@@ -133,12 +133,14 @@ describe('persistent transcript page cache', () => {
         expect(next.rows.map((r) => r.seq)).toEqual([10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22]);
     });
 
-    it('starts a new record when a page is not contiguous with the cache', () => {
-        const start = mergeTranscriptPage(null, range(100, 110), { lo: 100, hi: Infinity }, 1);
-        const next = mergeTranscriptPage(start, range(10, 20), { lo: 10, hi: 20 }, 2);
-        expect(next.lo).toBe(10);
-        expect(next.hi).toBe(20);
-        expect(next.rows).toHaveLength(11);
+    it('starts a new record when a newer page is not contiguous, and skips an older one', () => {
+        const start = mergeTranscriptPage(null, range(100, 110), { lo: 100, hi: 110 }, 1);
+        const older = mergeTranscriptPage(start, range(10, 20), { lo: 10, hi: 20 }, 2);
+        expect(older).toBe(start);
+        const newer = mergeTranscriptPage(start, range(200, 210), { lo: 200, hi: Infinity }, 3);
+        expect(newer.lo).toBe(200);
+        expect(newer.hi).toBe(210);
+        expect(newer.rows).toHaveLength(11);
     });
 
     it('builds a descending page only when the cache proves it complete', () => {
@@ -352,5 +354,160 @@ describe('persistent transcript page cache', () => {
         const count = server.requests.length;
         await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
         expect(server.requests.slice(count).every((path) => path.includes('changedAfter=') || path.includes('afterSeq='))).toBe(true);
+    });
+});
+
+describe('persistent transcript page cache: harder edge cases', () => {
+    beforeEach(() => resetChangedAfterSupportForTests());
+    const text = (r: ApiMessage) => (r.content as { c: string }).c;
+
+    it('keeps a very large session to the newest rows, contiguous, and still answers reopens', async () => {
+        const server = fakeServer(range(1, 3000));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(500) });
+        for (let beforeSeq = 2501; beforeSeq > 1; beforeSeq -= 500) {
+            await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(beforeSeq, 500) });
+        }
+        const record = [...store.records.values()][0]!;
+        expect(record.rows.length).toBe(1500);
+        expect(record.lo).toBe(1501);
+        expect(record.atStart).toBe(false);
+        expect(record.rows.every((r, i) => r.seq === record.lo + i)).toBe(true);
+
+        // A page below the kept rows comes from the network, and is correct.
+        const count = server.requests.length;
+        const deep = await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(1001, 50) });
+        expect(deep.messages.map((r) => r.seq)).toEqual(range(951, 1000).map((r) => r.seq).reverse());
+        expect(server.requests.length).toBe(count + 1);
+
+        server.setRows(range(1, 3010));
+        const reopened = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(500) });
+        expect(reopened.messages[0]!.seq).toBe(3010);
+        expect(reopened.messages).toHaveLength(500);
+        expect(server.requests.slice(count + 1).every((p) => p.includes('afterSeq=') || p.includes('changedAfter='))).toBe(true);
+    });
+
+    it('trims a stream whose rows are too big to store, keeping the newest', async () => {
+        const big = 'x'.repeat(20_000);
+        const server = fakeServer(range(1, 500).map((r) => row(r.seq, `${r.seq}:${big}`)));
+        const store = memoryStore();
+        const page = await fetchTranscriptPageWithCache({ sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage(500) });
+        expect(page.messages).toHaveLength(500);
+        const record = [...store.records.values()][0]!;
+        expect(JSON.stringify(record.rows).length).toBeLessThanOrEqual(8_000_000);
+        expect(record.rows[record.rows.length - 1]!.seq).toBe(500);
+        expect(record.lo).toBe(record.rows[0]!.seq);
+        expect(record.atStart).toBe(false);
+    });
+
+    it('does not vouch for rows another window added while a reopen was running', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        let release!: () => void;
+        let reached!: () => void;
+        const reachedGate = new Promise<void>((resolve) => { reached = resolve; });
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let gated = false;
+        const gatedFetch = async (page: TranscriptPageRequest) => {
+            if (gated && page.requestPath.includes('changedAfter=')) {
+                gated = false;
+                reached();
+                await gate;
+            }
+            return server.fetchNetwork(page);
+        };
+        const common = { sessionId: 's1', store, scopeKey: 'scope' } as const;
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage(150) });
+        expect([...store.records.values()][0]!.lo).toBe(151);
+
+        // Window A starts a reopen and stops at the edit check.
+        gated = true;
+        const windowA = fetchTranscriptPageWithCache({ ...common, fetchNetwork: gatedFetch, purpose: 'initial', page: initialPage(150) });
+        await reachedGate;
+        // Window B scrolls up meanwhile; then row 120 is edited, and much later a new row arrives.
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'older', page: olderPage(151, 50) });
+        expect([...store.records.values()][0]!.lo).toBe(101);
+        server.setRows([
+            ...server.rows().map((r) => (r.seq === 120 ? row(120, 'edited-120', at(301)) : r)),
+            row(301, 'm301', at(320)),
+        ]);
+        release();
+        await windowA;
+
+        // The next open must still find the edit to row 120 and serve it from the device.
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage(150) });
+        const count = server.requests.length;
+        const older = await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'older', page: olderPage(151, 50) });
+        expect(server.requests.length).toBe(count);
+        expect(older.messages.find((r) => r.seq === 120)).toBeDefined();
+        expect(text(older.messages.find((r) => r.seq === 120)!)).toBe('edited-120');
+    });
+
+    it('leaves the device copy as it was when the network fails mid-reopen, and recovers next time', async () => {
+        const server = fakeServer(range(1, 200));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope' } as const;
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage(150) });
+        const before = structuredClone([...store.records.values()][0]!);
+        server.setRows([...server.rows(), ...range(201, 210)]);
+        const offline = async (page: TranscriptPageRequest) => {
+            if (page.requestPath.includes('afterSeq=') && !page.requestPath.includes('changedAfter=')) throw new TypeError('Network request failed');
+            return server.fetchNetwork(page);
+        };
+        await expect(fetchTranscriptPageWithCache({ ...common, fetchNetwork: offline, purpose: 'initial', page: initialPage(150) })).rejects.toThrow('Network request failed');
+        expect([...store.records.values()][0]).toEqual(before);
+        const page = await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage(150) });
+        expect(page.messages[0]!.seq).toBe(210);
+        expect(page.messages).toHaveLength(150);
+    });
+
+    it('does not depend on the device clock', async () => {
+        for (const deviceNow of [0, T0 + 10 * 365 * 86_400_000]) {
+            resetChangedAfterSupportForTests();
+            const server = fakeServer(range(1, 200));
+            const store = memoryStore();
+            const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, now: () => deviceNow } as const;
+            await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(150) });
+            server.setRows(server.rows().map((r) => (r.seq === 60 ? row(60, 'edited-60', at(250)) : r)));
+            await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(150) });
+            const record = [...store.records.values()][0]!;
+            expect(text(record.rows.find((r) => r.seq === 60)!)).toBe('edited-60');
+        }
+    });
+
+    it('ignores a record written by a newer cache version and replaces it', async () => {
+        const server = fakeServer(range(1, 100));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        const key = [...store.records.keys()][0]!;
+        store.records.set(key, { ...store.records.get(key)!, v: 2, rows: [{ future: true }] } as unknown as TranscriptPageCacheRecordV1);
+        const count = server.requests.length;
+        const page = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(page.messages).toHaveLength(50);
+        expect(server.requests.slice(count)).toEqual([initialPage().requestPath]);
+        expect(store.records.get(key)!.v).toBe(1);
+    });
+
+    it('keeps each signed-in account apart on one device', async () => {
+        const server = fakeServer(range(1, 100));
+        const store = memoryStore();
+        const base = { sessionId: 's1', store, fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...base, scopeKey: 'server|account-a', purpose: 'initial', page: initialPage() });
+        const count = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...base, scopeKey: 'server|account-b', purpose: 'initial', page: initialPage() });
+        expect(server.requests.slice(count)).toEqual([initialPage().requestPath]);
+        expect(store.records.size).toBe(2);
+    });
+
+    it('still answers when the device storage refuses every write', async () => {
+        const server = fakeServer(range(1, 100));
+        const full: TranscriptPageCacheStore = {
+            read: async () => null,
+            update: async () => { throw Object.assign(new Error('full'), { name: 'QuotaExceededError' }); },
+        };
+        const page = await fetchTranscriptPageWithCache({ sessionId: 's1', store: full, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        expect(page.messages).toHaveLength(50);
     });
 });

@@ -60,6 +60,14 @@ function parseIndex(raw: string | null): Record<string, IndexEntry> {
     }
 }
 
+/** A write failed because storage is full (IndexedDB quota, or a full disk on the device). */
+export function isOutOfSpaceError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const { name, message } = error as { name?: unknown; message?: unknown };
+    if (name === 'QuotaExceededError') return true;
+    return typeof message === 'string' && /quota|no space|ENOSPC|disk full/i.test(message);
+}
+
 export function createFileTranscriptPageCacheStore(params: Readonly<{
     fs: TranscriptCacheFileSystem;
     maxStreams: number;
@@ -89,6 +97,24 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
         return dropped;
     });
 
+    const evictOldest = async (keepName: string): Promise<number> => {
+        const dropped = await serialize(INDEX_FILE, async () => {
+            const index = parseIndex(await fs.readText(INDEX_FILE));
+            const others = Object.entries(index)
+                .filter(([name]) => name !== keepName)
+                .sort((left, right) => left[1][0] - right[1][0]);
+            const drop = others.slice(0, Math.max(1, Math.ceil(others.length / 2))).map(([name]) => name);
+            if (drop.length === 0) return drop;
+            for (const name of drop) delete index[name];
+            await fs.writeText(INDEX_FILE, JSON.stringify(index)).catch(() => undefined);
+            return drop;
+        });
+        for (const name of dropped) {
+            await serialize(name, () => fs.remove(name)).catch(() => undefined);
+        }
+        return dropped.length;
+    };
+
     return {
         read: async (key) => {
             const name = transcriptCacheFileName(key);
@@ -96,7 +122,7 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
         },
         update: async (key, update) => {
             const name = transcriptCacheFileName(key);
-            const changed = await serialize(name, async () => {
+            const write = () => serialize(name, async () => {
                 const current = parseStored(await fs.readText(name), key);
                 const next = update(current);
                 if (next === current) return false;
@@ -104,6 +130,14 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
                 else await fs.writeText(name, JSON.stringify({ key, record: next } satisfies StoredFileV1));
                 return true;
             });
+            let changed: boolean;
+            try {
+                changed = await write();
+            } catch (error) {
+                // Disk full: drop the least recently used half of the other streams, retry once.
+                if (!isOutOfSpaceError(error) || (await evictOldest(name)) === 0) throw error;
+                changed = await write();
+            }
             if (!changed) return;
             const dropped = await touchIndex(name, key);
             for (const droppedName of dropped) {
