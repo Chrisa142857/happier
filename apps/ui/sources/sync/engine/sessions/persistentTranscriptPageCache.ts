@@ -5,8 +5,9 @@
  * What is stored: the server's `ApiMessage` rows exactly as they arrived. For an E2EE session
  * `content` is still ciphertext here, the same bytes the server holds; nothing is decrypted
  * before it is written. A plain (non-E2EE) session's rows are stored as the server sent them.
- * The cache lives in the same IndexedDB store as other browser records, so logout
- * (`clearPersistence`) wipes it.
+ * On web the cache lives in the same IndexedDB store as other browser records; on iOS and
+ * Android it is one file per stream in the app's documents directory. Logout
+ * (`clearPersistence`) wipes both.
  *
  * Coverage model, per stream (server/account scope + session + scope + sidechain):
  * `rows` holds every server row of that stream whose seq lies in `[lo, hi]`, ascending by seq.

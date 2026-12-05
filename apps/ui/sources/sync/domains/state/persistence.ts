@@ -1,5 +1,6 @@
 import { MMKV } from 'react-native-mmkv';
 import { Platform } from 'react-native';
+import { clearNativeTranscriptPageCacheFiles } from '../../engine/sessions/persistentTranscriptPageCacheNativeFiles';
 import { z } from 'zod';
 import { ACCOUNT_SETTING_ARTIFACTS } from '../settings/settings';
 import type { Settings } from '../settings/settings';
@@ -1737,5 +1738,6 @@ export function clearPersistence(): void | Promise<void> {
             mmkv.clearAll();
         })();
     }
+    clearNativeTranscriptPageCacheFiles();
     mmkv.clearAll();
 }
