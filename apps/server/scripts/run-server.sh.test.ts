@@ -25,6 +25,13 @@ exit 0
   return yarnPath;
 }
 
+async function writeFakeNode(params: Readonly<{ dir: string; logPath: string }>): Promise<string> {
+  const nodePath = join(params.dir, 'node');
+  await writeFile(nodePath, `#!/bin/sh\nset -e\necho "NODE $@" >> "${params.logPath}"\n`, { mode: 0o755 });
+  await chmod(nodePath, 0o755);
+  return nodePath;
+}
+
 async function writeFakePackagedRuntime(params: Readonly<{ dir: string; logPath: string }>): Promise<string> {
   const serverPath = join(params.dir, 'happier-server');
   const migrationPath = join(params.dir, 'happier-server-migrate');
@@ -73,6 +80,7 @@ describe('run-server.sh', () => {
     await rm(binDir, { recursive: true, force: true });
     await (await import('node:fs/promises')).mkdir(binDir, { recursive: true });
     await writeFakeYarn({ dir: binDir, logPath });
+    await writeFakeNode({ dir: binDir, logPath });
   });
 
   afterEach(async () => {
@@ -110,8 +118,8 @@ describe('run-server.sh', () => {
     });
     expect(res.status).toBe(0);
     const lines = await readLogLines(logPath);
-    const yarnLines = lines.filter((l) => l.startsWith('YARN '));
-    expect(yarnLines.join('\n')).toContain('YARN --cwd apps/server start:light');
+    expect(lines.filter((l) => l.startsWith('YARN '))).toEqual([]);
+    expect(lines).toContain('NODE --import tsx ./sources/main.light.ts');
   });
 
   it('runs migrate deploy for postgres then starts full flavor by default', async () => {
@@ -131,7 +139,26 @@ describe('run-server.sh', () => {
     const lines = await readLogLines(logPath);
     const yarnLines = lines.filter((l) => l.startsWith('YARN '));
     expect(yarnLines[0]).toContain('YARN --cwd apps/server migrate:deploy');
-    expect(yarnLines[yarnLines.length - 1]).toContain('YARN --cwd apps/server start');
+    expect(yarnLines).toEqual(['YARN --cwd apps/server migrate:deploy']);
+    expect(lines[lines.length - 1]).toBe('NODE --import tsx ./sources/main.ts');
+  });
+
+  it('starts through yarn when HAPPIER_SERVER_START_VIA_YARN=1', async () => {
+    const res = spawnSync('sh', [getScriptPath()], {
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH ?? ''}`,
+        HAPPIER_DB_PROVIDER: 'postgres',
+        HAPPIER_SERVER_START_VIA_YARN: 'true',
+        RUN_MIGRATIONS: '0',
+      },
+      stdio: 'pipe',
+      encoding: 'utf8',
+    });
+    expect(res.status).toBe(0);
+    const lines = await readLogLines(logPath);
+    expect(lines.filter((l) => l.startsWith('NODE '))).toEqual([]);
+    expect(lines.filter((l) => l.startsWith('YARN '))).toEqual(['YARN --cwd apps/server start']);
   });
 
   it('runs migrate deploy with the mysql schema when HAPPIER_DB_PROVIDER=mysql', async () => {
@@ -172,12 +199,12 @@ describe('run-server.sh', () => {
     expect(res.status).toBe(0);
     const lines = await readLogLines(logPath);
     const yarnLines = lines.filter((l) => l.startsWith('YARN '));
-    expect(yarnLines).toHaveLength(2);
+    expect(yarnLines).toHaveLength(1);
     expect(yarnLines[0]).toContain('YARN --cwd apps/server migrate:deploy');
     expect(lines.join('\n')).toContain('ENV DATABASE_URL= SQLITE_AUTO=1');
     expect(lines.join('\n')).toContain('SQLITE_AUTO=1');
     expect(lines.join('\n')).toContain(`SQLITE_MIGRATIONS_DIR=${resolve(__dirname, '../prisma/sqlite/migrations')}`);
-    expect(yarnLines[1]).toContain('YARN --cwd apps/server start:light');
+    expect(lines).toContain('NODE --import tsx ./sources/main.light.ts');
   });
 
   it('runs the packaged postgres migration owner before the configured full server', async () => {
