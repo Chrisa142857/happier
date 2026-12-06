@@ -149,7 +149,7 @@ describe("eventRouter (rooms)", () => {
         expect(narrow.emit).toHaveBeenCalledWith("update", expect.anything());
     });
 
-    it("preserves matching runner delivery and excludes passive sockets from in-memory transcript streams", () => {
+    it("sends in-memory transcript streams to legacy and session sockets, not to narrowed CLI account sockets or passive sockets", () => {
         const legacy = { emit: vi.fn() };
         const narrow = { emit: vi.fn() };
         const declared = { emit: vi.fn() };

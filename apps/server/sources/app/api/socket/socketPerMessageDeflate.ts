@@ -6,10 +6,13 @@
  * already compressed. Encrypted payloads are base64 text, so deflate recovers roughly the base64
  * overhead plus the JSON envelope, which matters on hosting that bills outbound bandwidth.
  *
- * `HAPPIER_SOCKET_PER_MESSAGE_DEFLATE=1` turns it on for frames of at least
- * `HAPPIER_SOCKET_PER_MESSAGE_DEFLATE_THRESHOLD` bytes (default 1024). Clients that do not offer the
- * extension during the handshake keep receiving uncompressed frames, so this is safe for every
- * released client. The cost is one zlib context per WebSocket connection.
+ * `HAPPIER_SOCKET_PER_MESSAGE_DEFLATE=1` turns it on. Clients that do not offer the extension during
+ * the handshake keep receiving uncompressed frames, so this is safe for every released client.
+ *
+ * `HAPPIER_SOCKET_PER_MESSAGE_DEFLATE_THRESHOLD` (default 1024) is passed to ws, but ws 8 only applies
+ * it when no_context_takeover was negotiated. Released clients do not ask for that, so in practice
+ * every frame is compressed, small ones included. The cost is CPU per frame and one zlib context
+ * kept for the lifetime of each WebSocket connection.
  */
 export function resolveSocketPerMessageDeflateOptions(env: NodeJS.ProcessEnv): { perMessageDeflate?: { threshold: number } } {
     const raw = (env.HAPPIER_SOCKET_PER_MESSAGE_DEFLATE ?? "").trim().toLowerCase();
