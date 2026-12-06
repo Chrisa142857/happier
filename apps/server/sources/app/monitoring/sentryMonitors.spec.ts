@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 const captureCheckInSpy = vi.hoisted(() =>
     vi.fn<(checkIn: any, monitorConfig?: any) => string>(() => "checkin-1"),
@@ -10,6 +10,12 @@ vi.mock("@sentry/node", () => ({
 }));
 
 import { maybeCaptureSentryMonitorCheckIn } from "./sentryMonitors";
+import { loadSentryModule } from "@/app/monitoring/sentryModule";
+
+// The server loads @sentry/node only once Sentry is set up; load the mocked module here.
+beforeAll(async () => {
+    await loadSentryModule();
+});
 
 describe("app/monitoring/sentryMonitors", () => {
     it("captures in_progress and ok when enabled", async () => {

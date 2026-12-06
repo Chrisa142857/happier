@@ -9,7 +9,7 @@ async function run(): Promise<void> {
     process.env.HAPPIER_SERVER_FLAVOR = flavor;
 
     // Initialize Sentry before importing the server runtime so auto-instrumentation can patch dependencies (Fastify, etc).
-    initializeServerSentry(process.env);
+    await initializeServerSentry(process.env);
     registerProcessHandlers();
 
     const { startServer } = await import('@/startServer');

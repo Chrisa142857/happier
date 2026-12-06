@@ -127,7 +127,7 @@ async function warnIfSqliteDatabaseFilesExceedThreshold(env: NodeJS.ProcessEnv):
 export async function startServer(flavor: ServerFlavor): Promise<void> {
     process.env.HAPPY_SERVER_FLAVOR = flavor;
     process.env.HAPPIER_SERVER_FLAVOR = flavor;
-    initializeServerSentry(process.env);
+    await initializeServerSentry(process.env);
     const role = getServerRoleFromEnv(process.env);
     const shouldEnableRedisAdapter = shouldEnableRedisAdapterFromEnv(process.env, flavor);
     const dbProvider = getDbProviderFromEnv(process.env, flavor === 'light' ? 'sqlite' : 'postgres');

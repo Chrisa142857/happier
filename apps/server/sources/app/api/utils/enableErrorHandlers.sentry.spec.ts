@@ -1,5 +1,5 @@
 import Fastify from "fastify";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 const captureExceptionSpy = vi.hoisted(() => vi.fn());
 const capturedScopes = vi.hoisted(() => [] as Array<{
@@ -23,6 +23,12 @@ vi.mock("@sentry/node", () => ({
 }));
 
 import { enableErrorHandlers } from "./enableErrorHandlers";
+import { loadSentryModule } from "@/app/monitoring/sentryModule";
+
+// The server loads @sentry/node only once Sentry is set up; load the mocked module here.
+beforeAll(async () => {
+    await loadSentryModule();
+});
 
 describe("app/api/utils/enableErrorHandlers (sentry)", () => {
     it("captures 5xx errors via Sentry", async () => {

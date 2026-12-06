@@ -1,6 +1,6 @@
-import * as Sentry from "@sentry/node";
 
 import { parseOptionalBooleanEnv } from "@/config/env";
+import { getActiveSentry } from "./sentryModule";
 
 function isMonitorsEnabled(env: NodeJS.ProcessEnv): boolean {
     return parseOptionalBooleanEnv(env.SENTRY_MONITORS_ENABLED ?? env.HAPPIER_SENTRY_MONITORS_ENABLED) ?? false;
@@ -20,7 +20,8 @@ export function maybeCaptureSentryMonitorCheckIn(params: {
     if (!isMonitorsEnabled(params.env)) {
         return params.run();
     }
-    if (!Sentry.getClient()) {
+    const Sentry = getActiveSentry();
+    if (!Sentry) {
         return params.run();
     }
 

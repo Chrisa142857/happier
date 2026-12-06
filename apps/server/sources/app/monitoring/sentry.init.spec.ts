@@ -8,6 +8,20 @@ describe("app/monitoring/sentry (init)", () => {
         vi.clearAllMocks();
     });
 
+    it("does not load @sentry/node when no DSN is configured", async () => {
+        const factory = vi.fn(() => ({ getClient: () => null, init: vi.fn() }));
+        vi.doMock("@sentry/node", factory);
+
+        const { initializeServerSentry } = await import("./sentry");
+        const { getLoadedSentryModule, getActiveSentry } = await import("./sentryModule");
+
+        await initializeServerSentry({} as any);
+
+        expect(factory).not.toHaveBeenCalled();
+        expect(getLoadedSentryModule()).toBeNull();
+        expect(getActiveSentry()).toBeNull();
+    });
+
     it("does nothing when Sentry is already initialized", async () => {
         const initSpy = vi.fn();
 
@@ -22,7 +36,7 @@ describe("app/monitoring/sentry (init)", () => {
 
         const { initializeServerSentry } = await import("./sentry");
 
-        initializeServerSentry({ SENTRY_DSN: "https://dsn@example/1" } as any);
+        await initializeServerSentry({ SENTRY_DSN: "https://dsn@example/1" } as any);
 
         expect(initSpy).toHaveBeenCalledTimes(0);
     });
@@ -47,11 +61,11 @@ describe("app/monitoring/sentry (init)", () => {
 
         const { initializeServerSentry } = await import("./sentry");
 
-        initializeServerSentry({
+        await initializeServerSentry({
             SENTRY_DSN: "https://dsn@example/1",
             SENTRY_TRACES_SAMPLE_RATE: "0.1",
         } as any);
-        initializeServerSentry({
+        await initializeServerSentry({
             SENTRY_DSN: "https://dsn@example/1",
             SENTRY_TRACES_SAMPLE_RATE: "0.1",
         } as any);
@@ -81,7 +95,7 @@ describe("app/monitoring/sentry (init)", () => {
 
         const { initializeServerSentry } = await import("./sentry");
 
-        initializeServerSentry({
+        await initializeServerSentry({
             SENTRY_DSN: "https://dsn@example/1",
             SENTRY_PROFILE_SESSION_SAMPLE_RATE: "0.25",
             SENTRY_PROFILE_LIFECYCLE: "trace",
@@ -105,7 +119,7 @@ describe("app/monitoring/sentry (init)", () => {
         try {
             vi.doMock("@sentry/node", () => ({ getClient: () => null, init: initSpy }));
             const { initializeServerSentry } = await import("./sentry");
-            initializeServerSentry({
+            await initializeServerSentry({
                 SENTRY_DSN: "https://dsn@example/1",
                 SENTRY_PROFILE_SESSION_SAMPLE_RATE: "1",
             });
