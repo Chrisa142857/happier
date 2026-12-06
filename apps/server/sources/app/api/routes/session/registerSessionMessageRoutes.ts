@@ -275,7 +275,7 @@ export function registerSessionMessageRoutes(app: Fastify) {
                 // Rows with afterSeq < seq < beforeSeq (either bound optional) whose updatedAt is
                 // after this epoch-ms time, oldest seq first. Lets a client that keeps rows on the device find rows edited since it
                 // last looked, without downloading the rows that did not change.
-                changedAfter: z.coerce.number().int().min(0).optional(),
+                changedAfter: z.coerce.number().int().min(0).max(8_640_000_000_000_000).optional(),
             }).superRefine((value, ctx) => {
                 if (value.changedAfter !== undefined && (
                     value.projection !== undefined
@@ -363,7 +363,7 @@ export function registerSessionMessageRoutes(app: Fastify) {
             return reply.code(404).send({ error: 'Session not found' });
         }
 
-        if (afterSeq !== undefined) {
+        if (afterSeq !== undefined && changedAfter === undefined) {
             catchupFollowupFetchesCounter.inc({ type: 'session-messages-afterSeq' });
         }
 
@@ -456,7 +456,7 @@ export function registerSessionMessageRoutes(app: Fastify) {
 
         const hasMore = messages.length > limit;
         const resultMessages = hasMore ? messages.slice(0, limit) : messages;
-        if (afterSeq !== undefined) {
+        if (afterSeq !== undefined && changedAfter === undefined) {
             catchupFollowupReturnedCounter.inc({ type: 'session-messages-afterSeq' }, resultMessages.length);
         }
         const nextBeforeSeq =

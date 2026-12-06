@@ -3,7 +3,7 @@ import { brotliDecompressSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 
 import { enableApiCompression } from './enableApiCompression';
-import { enableApiEtag, matchesIfNoneMatch } from './enableApiEtag';
+import { enableApiEtag, matchesIfNoneMatch, wouldCompress } from './enableApiEtag';
 
 const big = { sessions: Array.from({ length: 40 }, (_, i) => ({ id: `s${i}`, metadata: 'x'.repeat(200) })) };
 
@@ -74,6 +74,21 @@ describe('API conditional GET', () => {
         });
     });
 
+    it('keeps the Vary of an uncompressed 200 on its 304', async () => {
+        await withApp(async (app) => {
+            for (const encoding of [undefined, 'identity', 'gzip;q=0']) {
+                const headers: Record<string, string> = { authorization: 'Bearer a' };
+                if (encoding) headers['accept-encoding'] = encoding;
+                const first = await app.inject({ url: '/v2/sessions', headers });
+                expect(first.headers['content-encoding']).toBeUndefined();
+                const second = await app.inject({ url: '/v2/sessions', headers: { ...headers, 'if-none-match': String(first.headers.etag) } });
+                expect(second.statusCode).toBe(304);
+                const varyOf = (value: unknown) => String(value ?? '').toLowerCase().split(',').map((v) => v.trim()).sort();
+                expect(varyOf(second.headers.vary)).toEqual(varyOf(first.headers.vary));
+            }
+        });
+    });
+
     it('leaves no-store, non-GET, error and non-API responses alone', async () => {
         await withApp(async (app) => {
             for (const [method, url] of [['GET', '/v1/no-store'], ['POST', '/v2/sessions'], ['GET', '/v1/missing'], ['GET', '/not-api']] as const) {
@@ -97,5 +112,14 @@ describe('API conditional GET', () => {
         expect(matchesIfNoneMatch('*', 'W/"b"')).toBe(true);
         expect(matchesIfNoneMatch('"c"', 'W/"b"')).toBe(false);
         expect(matchesIfNoneMatch(undefined, 'W/"b"')).toBe(false);
+    });
+
+    it('predicts when @fastify/compress would compress', () => {
+        expect(wouldCompress({ 'accept-encoding': 'gzip, br' }, 'application/json; charset=utf-8')).toBe(true);
+        expect(wouldCompress({ 'accept-encoding': 'br;q=0, gzip;q=0' }, 'application/json')).toBe(false);
+        expect(wouldCompress({}, 'application/json')).toBe(false);
+        expect(wouldCompress({ 'accept-encoding': 'gzip', 'x-no-compression': '1' }, 'application/json')).toBe(false);
+        expect(wouldCompress({ 'accept-encoding': 'gzip' }, 'image/png')).toBe(false);
+        expect(wouldCompress({ 'accept-encoding': '*' }, 'text/plain')).toBe(true);
     });
 });

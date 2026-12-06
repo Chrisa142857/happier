@@ -45,7 +45,7 @@ export function enableApiEtag(app: FastifyInstance<any, any, any, any>, env: Nod
             // The 200 carries `Vary: accept-encoding` once its body passes the compression threshold;
             // a 304 must repeat it (RFC 9110 15.4.5) though its empty body is never compressed.
             const bodyBytes = typeof payload === 'string' ? Buffer.byteLength(payload) : payload.length;
-            if (bodyBytes >= COMPRESSION_THRESHOLD_BYTES) {
+            if (bodyBytes >= COMPRESSION_THRESHOLD_BYTES && wouldCompress(request.headers, contentType)) {
                 const current = String(reply.getHeader('vary') ?? '');
                 if (!/(^|,)\s*accept-encoding\s*(,|$)/i.test(current)) {
                     reply.header('vary', current ? `${current}, accept-encoding` : 'accept-encoding');
@@ -55,6 +55,26 @@ export function enableApiEtag(app: FastifyInstance<any, any, any, any>, env: Nod
             return null;
         }
         return payload;
+    });
+}
+
+/**
+ * Mirrors the checks @fastify/compress makes before it compresses (and adds `Vary: accept-encoding`
+ * to) a 200, so the 304 does not advertise a broader Vary than the 200 it stands for.
+ */
+export function wouldCompress(headers: Record<string, string | string[] | undefined>, contentType: string): boolean {
+    if (headers['x-no-compression'] !== undefined) return false;
+    const type = (contentType || 'application/json').split(';', 1)[0]!.trim().toLowerCase();
+    if (!/^(text\/|application\/(json|javascript|xml)$|application\/[\w.+-]+\+(json|xml)$)/.test(type)) return false;
+    const raw = headers['accept-encoding'];
+    if (raw === undefined) return false;
+    const accept = (Array.isArray(raw) ? raw.join(',') : raw).toLowerCase();
+    return accept.split(',').some((part) => {
+        const [token, ...params] = part.trim().split(';');
+        const name = token!.trim();
+        if (!['gzip', 'x-gzip', 'br', 'deflate', '*'].includes(name)) return false;
+        const q = params.map((p) => p.trim()).find((p) => p.startsWith('q='));
+        return q === undefined || Number(q.slice(2)) > 0;
     });
 }
 

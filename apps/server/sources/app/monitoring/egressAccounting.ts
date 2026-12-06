@@ -72,10 +72,10 @@ function packetDataBytes(data: unknown): number {
 }
 
 /** Normalizes a route pattern so per-id URLs share one bucket. */
-function routeKey(method: string, routeUrl: string | undefined, rawUrl: string | undefined): string {
+function routeKey(method: string, routeUrl: string | undefined): string {
     if (routeUrl) return `${method} ${routeUrl}`;
-    const path = (rawUrl ?? "").split("?")[0] ?? "";
-    return `${method} ${path.replace(/\/[A-Za-z0-9_-]{20,}/g, "/:id")}`;
+    // Unmatched requests (404s, scanners) would otherwise create one map key per raw path.
+    return `${method} (unmatched)`;
 }
 
 export function enableHttpEgressAccounting(app: FastifyInstance<any, any, any, any>): void {
@@ -90,7 +90,7 @@ export function enableHttpEgressAccounting(app: FastifyInstance<any, any, any, a
         if (typeof start !== "number" || !socket) return;
         const bytes = Math.max(0, socket.bytesWritten - start);
         const routeUrl = (request as unknown as { routeOptions?: { url?: string } }).routeOptions?.url;
-        add(httpByRoute, routeKey(request.method, routeUrl, request.url), bytes);
+        add(httpByRoute, routeKey(request.method, routeUrl), bytes);
     });
     ensureReportTimer();
 }
