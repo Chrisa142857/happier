@@ -16,10 +16,16 @@ vi.mock('@/startServer', () => ({
   startServer: mocks.startServer,
 }));
 
-it('starts the light server when the executable entrypoint is evaluated', async () => {
-  await import('./main.light');
+it('starts the light server when the executable entrypoint is evaluated, then exits once it has shut down', async () => {
+  const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+  try {
+    await import('./main.light');
 
-  await vi.waitFor(() => {
-    expect(mocks.startServer).toHaveBeenCalledWith('light');
-  });
+    await vi.waitFor(() => {
+      expect(mocks.startServer).toHaveBeenCalledWith('light');
+      expect(exitSpy).toHaveBeenCalledWith(0);
+    });
+  } finally {
+    exitSpy.mockRestore();
+  }
 });
