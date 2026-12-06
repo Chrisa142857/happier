@@ -1,10 +1,15 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ApiMessage, ApiSessionMessagesResponse } from '@/sync/api/types/apiTypes';
 
 import {
+    applyLiveTranscriptRows,
     coverageOfResponse,
+    discardTranscriptPageCacheWrites,
     fetchTranscriptPageWithCache,
+    flushLiveTranscriptRows,
+    LIVE_ROW_FLUSH_DELAY_MS,
+    LIVE_ROW_FLUSH_MAX_DELAY_MS,
     mergeTranscriptPage,
     noteLiveTranscriptRow,
     readDescendingPageFromCache,
@@ -57,8 +62,8 @@ function fakeServer(initialRows: ApiMessage[], options: Readonly<{ supportsChang
         const beforeSeq = query.get('beforeSeq');
         const changedAfter = query.get('changedAfter');
         if (afterSeq !== null && beforeSeq !== null && !(changedAfter !== null && supportsChangedAfter)) {
-            // A stock server rejects the pair with 400, which the page fetch surfaces as a thrown error.
-            throw new Error('400: beforeSeq and afterSeq are mutually exclusive');
+            // A stock server rejects the pair with 400; the page fetch throws with `httpStatus`.
+            throw Object.assign(new Error('400: beforeSeq and afterSeq are mutually exclusive'), { httpStatus: 400 });
         }
         if (changedAfter !== null && supportsChangedAfter) {
             const changed = rows
@@ -250,6 +255,7 @@ describe('persistent transcript page cache', () => {
         });
         await noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: row(3, 'live', at(50)) });
         await noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: row(99, 'unknown', at(50)) });
+        await flushLiveTranscriptRows();
         const record = [...store.records.values()][0]!;
         expect(record.rows.find((r) => r.seq === 3)?.content).toEqual(row(3, 'live').content);
         expect(record.rows.some((r) => r.seq === 99)).toBe(false);
@@ -532,5 +538,215 @@ describe('persistent transcript page cache: harder edge cases', () => {
         };
         const page = await fetchTranscriptPageWithCache({ sessionId: 's1', store: full, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
         expect(page.messages).toHaveLength(50);
+    });
+});
+
+/** A memory store that counts the writes that change something, as the real stores do. */
+function countingStore() {
+    const store = memoryStore();
+    let writes = 0;
+    const counting: TranscriptPageCacheStore & { records: Map<string, TranscriptPageCacheRecordV1>; writes: () => number } = {
+        records: store.records,
+        read: store.read,
+        update: async (key, update) => {
+            const current = structuredClone(store.records.get(key) ?? null);
+            const next = update(current);
+            if (next === current) return;
+            writes += 1;
+            if (next) store.records.set(key, structuredClone(next));
+            else store.records.delete(key);
+        },
+        writes: () => writes,
+    };
+    return counting;
+}
+
+describe('persistent transcript page cache: review fixes', () => {
+    beforeEach(() => resetChangedAfterSupportForTests());
+    afterEach(() => {
+        discardTranscriptPageCacheWrites();
+        vi.useRealTimers();
+    });
+    const text = (r: ApiMessage | undefined) => (r?.content as { c: string } | undefined)?.c;
+    const note = (store: TranscriptPageCacheStore, r: ApiMessage) => noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: r });
+    const sidechainRow = (seq: number, sidechainId: string, updatedAt = at(seq)): ApiMessage => ({ ...row(seq, `sc${seq}`, updatedAt), sidechainId });
+
+    it('keeps the device copy and the edit check when the check request fails for a network reason', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope-flaky' } as const;
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'older', page: olderPage(251) });
+        expect([...store.records.values()][0]!.lo).toBe(201);
+        server.setRows(server.rows().map((r) => (r.seq === 220 ? row(220, 'edited-220', at(400)) : r)));
+
+        const flaky = async (page: TranscriptPageRequest) => {
+            if (page.requestPath.includes('changedAfter=')) throw new TypeError('Network request failed');
+            return server.fetchNetwork(page);
+        };
+        const second = await fetchTranscriptPageWithCache({ ...common, fetchNetwork: flaky, purpose: 'initial', page: initialPage() });
+        expect(second.messages[0]!.seq).toBe(300);
+        // The device copy is kept, not reset to the latest page.
+        expect([...store.records.values()][0]!.lo).toBe(201);
+
+        // The unchecked rows below the tail are read from the network, so the edit shows.
+        const count = server.requests.length;
+        const older = await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(count + 1);
+        expect(text(older.messages.find((r) => r.seq === 220))).toBe('edited-220');
+
+        // The server was not marked as lacking `changedAfter`: the next open checks edits again.
+        const third = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        expect(server.requests.slice(third).some((path) => path.includes('changedAfter='))).toBe(true);
+        // And older pages come from the device again once a check succeeded.
+        const fourth = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(fourth);
+    });
+
+    it('surfaces the error when the network is down for the whole open, and keeps the device copy', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope-offline' } as const;
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'older', page: olderPage(251) });
+        const before = structuredClone([...store.records.values()][0]!);
+        const offline = async () => { throw new TypeError('Network request failed'); };
+        await expect(fetchTranscriptPageWithCache({ ...common, fetchNetwork: offline, purpose: 'initial', page: initialPage() })).rejects.toThrow('Network request failed');
+        expect([...store.records.values()][0]).toEqual(before);
+    });
+
+    it('writes a streamed edit once, after the stream goes quiet, with its latest version', async () => {
+        vi.useFakeTimers();
+        const server = fakeServer(range(1, 10));
+        const store = countingStore();
+        await fetchTranscriptPageWithCache({ sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        const writesBefore = store.writes();
+        for (let tick = 1; tick <= 50; tick += 1) {
+            await note(store, row(3, `live-${tick}`, at(50) + tick));
+            await vi.advanceTimersByTimeAsync(100);
+        }
+        expect(store.writes()).toBe(writesBefore);
+        await vi.advanceTimersByTimeAsync(LIVE_ROW_FLUSH_DELAY_MS);
+        expect(store.writes()).toBe(writesBefore + 1);
+        const record = [...store.records.values()][0]!;
+        expect(text(record.rows.find((r) => r.seq === 3))).toBe('live-50');
+    });
+
+    it('writes a long stream at least every LIVE_ROW_FLUSH_MAX_DELAY_MS', async () => {
+        vi.useFakeTimers();
+        const server = fakeServer(range(1, 10));
+        const store = countingStore();
+        await fetchTranscriptPageWithCache({ sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        const writesBefore = store.writes();
+        const step = LIVE_ROW_FLUSH_DELAY_MS / 2;
+        let elapsed = 0;
+        for (let tick = 1; elapsed + step < LIVE_ROW_FLUSH_MAX_DELAY_MS; tick += 1) {
+            await note(store, row(3, `live-${tick}`, at(50) + tick));
+            await vi.advanceTimersByTimeAsync(step);
+            elapsed += step;
+        }
+        expect(store.writes()).toBe(writesBefore);
+        await note(store, row(3, 'live-last', at(50) + 1_000));
+        await vi.advanceTimersByTimeAsync(LIVE_ROW_FLUSH_MAX_DELAY_MS - elapsed);
+        expect(store.writes()).toBe(writesBefore + 1);
+    });
+
+    it('does not write a live row that changes nothing', async () => {
+        vi.useFakeTimers();
+        const server = fakeServer(range(1, 10));
+        const store = countingStore();
+        await fetchTranscriptPageWithCache({ sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        const writesBefore = store.writes();
+        await note(store, row(3));
+        await note(store, row(99, 'outside the cached range', at(99)));
+        await vi.advanceTimersByTimeAsync(LIVE_ROW_FLUSH_MAX_DELAY_MS);
+        await flushLiveTranscriptRows();
+        expect(store.writes()).toBe(writesBefore);
+    });
+
+    it('serves a page with live rows that are not written yet', async () => {
+        vi.useFakeTimers();
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(150) });
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(151, 150) });
+        await note(store, row(100, 'live-100', at(999)));
+        const count = server.requests.length;
+        const older = await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(151, 150) });
+        expect(server.requests.length).toBe(count);
+        expect(text(older.messages.find((r) => r.seq === 100))).toBe('live-100');
+    });
+
+    it('extends the cached tail with new live rows, so a catch-up page stays contiguous', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(500) });
+        for (let seq = 301; seq <= 310; seq += 1) await note(store, row(seq));
+        await flushLiveTranscriptRows();
+        server.setRows(range(1, 320));
+        const newer: TranscriptPageRequest = {
+            direction: 'newer',
+            requestPath: `${base}?scope=main&limit=50&afterSeq=310`,
+            scope: 'main',
+            afterSeq: 310,
+            limit: 50,
+        };
+        const page = await fetchTranscriptPageWithCache({ ...common, purpose: 'newer', page: newer });
+        expect(page.messages.map((r) => r.seq)).toEqual(range(311, 320).map((r) => r.seq));
+        const record = [...store.records.values()].find((r) => r.rows.length > 0)!;
+        expect(record.atStart).toBe(true);
+        expect(record.rows.map((r) => r.seq)).toEqual(range(1, 320).map((r) => r.seq));
+    });
+
+    it('applies live rows by stream: other streams advance coverage, moved rows leave or join', () => {
+        const record = mergeTranscriptPage(null, [row(1), row(2), row(3)], { lo: 0, hi: Infinity }, 1);
+        // Seq 4 is a sidechain row: the main stream has no row there. Seq 5 is main.
+        const next = applyLiveTranscriptRows(record, [
+            { row: row(5), member: true },
+            { row: sidechainRow(4, 'x'), member: false },
+        ]);
+        expect(next.hi).toBe(5);
+        expect(next.rows.map((r) => r.seq)).toEqual([1, 2, 3, 5]);
+        // A gap is never bridged.
+        expect(applyLiveTranscriptRows(next, [{ row: row(7), member: true }])).toBe(next);
+        // Row 2 moved to a sidechain: it leaves the main copy.
+        const moved = applyLiveTranscriptRows(next, [{ row: sidechainRow(2, 'x', at(99)), member: false }]);
+        expect(moved.rows.map((r) => r.seq)).toEqual([1, 3, 5]);
+        // And moving back puts it in place again.
+        const back = applyLiveTranscriptRows(moved, [{ row: row(2, 'back', at(100)), member: true }]);
+        expect(back.rows.map((r) => r.seq)).toEqual([1, 2, 3, 5]);
+        // An older version never replaces a newer one.
+        expect(applyLiveTranscriptRows(back, [{ row: row(2, 'old', at(50)), member: true }])).toBe(back);
+    });
+
+    it('writes nothing after a logout, from a page still loading or a live row still waiting', async () => {
+        const server = fakeServer(range(1, 100));
+        const store = memoryStore();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const slow = async (page: TranscriptPageRequest) => {
+            await gate;
+            return server.fetchNetwork(page);
+        };
+        await fetchTranscriptPageWithCache({ sessionId: 's2', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        await noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's2', row: row(100, 'live', at(500)) });
+        const loading = fetchTranscriptPageWithCache({ sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: slow, purpose: 'initial', page: initialPage() });
+        await Promise.resolve();
+        store.records.clear();
+        discardTranscriptPageCacheWrites();
+        release();
+        await loading;
+        await flushLiveTranscriptRows();
+        expect(store.records.size).toBe(0);
+    });
+
+    it('keeps the newer version of a row when an older page is merged after a live edit', () => {
+        const record = mergeTranscriptPage(null, [row(1), row(2, 'live', at(500)), row(3)], { lo: 0, hi: Infinity }, 1);
+        const merged = mergeTranscriptPage(record, [row(3), row(2), row(1)], { lo: 0, hi: Infinity }, 2);
+        expect(text(merged.rows.find((r) => r.seq === 2))).toBe('live');
     });
 });

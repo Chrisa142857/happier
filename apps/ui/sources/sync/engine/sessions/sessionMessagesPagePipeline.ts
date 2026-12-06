@@ -36,6 +36,17 @@ export class SessionMessagePageDecryptionError extends Error {
     }
 }
 
+/** A messages page answered with a status outside 2xx; `httpStatus` tells callers which. */
+export class SessionMessagesPageHttpError extends Error {
+    readonly httpStatus: number;
+
+    constructor(httpStatus: number, options?: { cause?: unknown }) {
+        super(`Session messages page failed (HTTP ${httpStatus})`, options);
+        this.name = 'SessionMessagesPageHttpError';
+        this.httpStatus = httpStatus;
+    }
+}
+
 export type DecryptedSessionMessage = Readonly<{
     id: string;
     seq?: number | null;
@@ -196,21 +207,25 @@ async function fetchSessionMessagesPageWithTelemetry(params: Readonly<{
         requestFields,
         () => params.request(params.page.requestPath),
     );
-    const json = await syncPerformanceTelemetry.measureAsync(
-        'sync.sessions.messages.responseJson',
-        {
-            ...requestFields,
-            status: typeof response.status === 'number' && Number.isFinite(response.status)
-                ? Math.trunc(response.status)
-                : 0,
-        },
-        () => response.json(),
-    );
-    return syncPerformanceTelemetry.measure(
-        'sync.sessions.messages.parseResponse',
-        requestFields,
-        () => parseSessionMessagesResponseJson(json),
-    );
+    const status = typeof response.status === 'number' && Number.isFinite(response.status)
+        ? Math.trunc(response.status)
+        : 0;
+    try {
+        const json = await syncPerformanceTelemetry.measureAsync(
+            'sync.sessions.messages.responseJson',
+            { ...requestFields, status },
+            () => response.json(),
+        );
+        return syncPerformanceTelemetry.measure(
+            'sync.sessions.messages.parseResponse',
+            requestFields,
+            () => parseSessionMessagesResponseJson(json),
+        );
+    } catch (error) {
+        // An error body is not a page; say which status the server answered.
+        if (status !== 0 && (status < 200 || status >= 300)) throw new SessionMessagesPageHttpError(status, { cause: error });
+        throw error;
+    }
 }
 
 function recordTranscriptPageCacheTelemetry(event: TranscriptPageCacheEvent): void {
@@ -401,7 +416,7 @@ export async function runSessionMessagesPagePipeline(params: {
     }
 
     const transcriptPageCache = params.transcriptPageCache === undefined
-        ? { store: resolveTranscriptPageCacheStore(), scopeKey: resolveTranscriptPageCacheScopeKey() }
+        ? { store: resolveTranscriptPageCacheStore(), scopeKey: resolveTranscriptPageCacheScopeKey(params.sessionId) }
         : params.transcriptPageCache;
     let answeredFromDevice = false;
     const data = await fetchTranscriptPageWithCache({

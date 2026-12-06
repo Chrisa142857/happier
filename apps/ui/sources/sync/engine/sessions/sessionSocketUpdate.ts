@@ -381,11 +381,11 @@ async function handleSessionMessageSocketUpdate(params: HandleSessionMessageSock
         rawMessage?.transcriptObservationProvenance,
     );
     const updateType = inferLifecycle ? 'new-message' : 'message-updated';
-    if (!inferLifecycle && rawMessage && typeof rawMessage.id === 'string' && typeof rawMessage.seq === 'number') {
-        // Keep the device-local transcript cache in step with in-place edits; best effort.
+    if (rawMessage && typeof rawMessage.id === 'string' && typeof rawMessage.seq === 'number') {
+        // Keep the device-local transcript cache in step with new rows and in-place edits; best effort.
         void noteLiveTranscriptRow({
             store: resolveTranscriptPageCacheStore(),
-            scopeKey: resolveTranscriptPageCacheScopeKey(),
+            scopeKey: resolveTranscriptPageCacheScopeKey(sessionId),
             sessionId,
             row: rawMessage,
         }).catch(() => undefined);

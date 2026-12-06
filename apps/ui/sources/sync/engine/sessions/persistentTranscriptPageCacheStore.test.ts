@@ -1,3 +1,4 @@
+import { IDBObjectStore } from 'fake-indexeddb';
 import { Platform } from 'react-native';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -73,5 +74,27 @@ describe('browser (IndexedDB) transcript cache store', () => {
         const { writeBrowserRecord } = await import('@/sync/domains/state/browserRecordStorage');
         await writeBrowserRecord(`transcript-page-cache:v1:${key('a')}`, '{"v":1,"rows":[');
         expect(await store.read(key('a'))).toBeNull();
+    });
+
+    it('does not write when an update changes nothing', async () => {
+        const store = resolveTranscriptPageCacheStore()!;
+        await store.update(key('a'), () => record());
+        const put = vi.spyOn(IDBObjectStore.prototype, 'put');
+        try {
+            await store.update(key('a'), (current) => current);
+            await store.update(key('missing'), (current) => current);
+            expect(put).not.toHaveBeenCalled();
+        } finally {
+            put.mockRestore();
+        }
+    });
+
+    it('takes a deleted stream out of the index', async () => {
+        const store = resolveTranscriptPageCacheStore()!;
+        await store.update(key('a'), () => record());
+        await store.update(key('b'), () => record());
+        await store.update(key('a'), () => null);
+        const index = (await listBrowserRecords('transcript-page-cache:v1-index')).get('transcript-page-cache:v1-index')!;
+        expect(Object.keys(JSON.parse(index))).toEqual([key('b')]);
     });
 });

@@ -6,8 +6,9 @@
  * `content` is still ciphertext here, the same bytes the server holds; nothing is decrypted
  * before it is written. A plain (non-E2EE) session's rows are stored as the server sent them.
  * On web the cache lives in the same IndexedDB store as other browser records; on iOS and
- * Android it is one file per stream in the app's documents directory. Logout
- * (`clearPersistence`) wipes both.
+ * Android it is one file per stream in the app's cache directory. Logout
+ * (`clearPersistence`) wipes both, and drops writes still in flight
+ * (`discardTranscriptPageCacheWrites`).
  *
  * Coverage model, per stream (server/account scope + session + scope + sidechain):
  * `rows` holds every server row of that stream whose seq lies in `[lo, hi]`, ascending by seq.
@@ -23,8 +24,9 @@
  * Edits: rows are edited in place on the server (streamed replies, delivery state). On every
  * reopen the tail is refetched, and rows below the tail edited since `changedAt` are fetched with
  * `changedAfter` (servers that do not echo it get no cache). While the app is open, live socket
- * edits patch cached rows (see `noteLiveTranscriptRow`). Rows a server deletes by retention stay
- * in the device copy until they leave the cache.
+ * rows patch cached rows and extend a contiguous tail (see `noteLiveTranscriptRow`); they are
+ * collected in memory and written a little later, one write per stream. Rows a server deletes by
+ * retention stay in the device copy until they leave the cache.
  */
 import type { ApiMessage, ApiSessionMessagesResponse } from '@/sync/api/types/apiTypes';
 
@@ -81,9 +83,52 @@ const CHANGED_PAGE_LIMIT = 200;
 const CHANGED_MAX_PAGES = 3;
 /** Scope keys whose server ignored `changedAfter`; the reopen shortcut is skipped for them. */
 const scopesWithoutChangedAfter = new Set<string>();
+/**
+ * Streams whose last edit check failed for a reason other than an unsupported server (offline,
+ * timeout, 5xx). Their older rows may be stale, so older pages come from the network until a
+ * later check succeeds.
+ */
+const streamsWithUncheckedEdits = new Set<string>();
+/** Bumped on logout; work that started before it writes nothing to the device copy. */
+let cacheGeneration = 0;
 
 export function resetChangedAfterSupportForTests(): void {
     scopesWithoutChangedAfter.clear();
+    streamsWithUncheckedEdits.clear();
+}
+
+/** The HTTP status a page fetch failed with, when the fetch reports one (`httpStatus`). */
+function readHttpStatus(error: unknown): number | null {
+    if (!error || typeof error !== 'object') return null;
+    const status = (error as { httpStatus?: unknown }).httpStatus;
+    return typeof status === 'number' && Number.isFinite(status) ? status : null;
+}
+
+export function currentTranscriptPageCacheGeneration(): number {
+    return cacheGeneration;
+}
+
+/**
+ * Logout: every cache write that is pending or still running is dropped, so it cannot bring the
+ * cleared device copy back. Call before the storage itself is cleared.
+ */
+export function discardTranscriptPageCacheWrites(): void {
+    cacheGeneration += 1;
+    for (const streams of pendingLiveStreams.values()) {
+        for (const pending of streams.values()) {
+            if (pending.timer) clearTimeout(pending.timer);
+        }
+    }
+    pendingLiveStreams.clear();
+    streamsWithUncheckedEdits.clear();
+}
+
+/** A view of `store` whose writes become no-ops once the cache was cleared after `generation`. */
+function writesUntilCleared(store: TranscriptPageCacheStore, generation: number): TranscriptPageCacheStore {
+    return {
+        ...store,
+        update: (key, update) => store.update(key, (current) => (cacheGeneration === generation ? update(current) : current)),
+    };
 }
 
 function rowUpdatedAt(row: ApiMessage): number {
@@ -245,7 +290,13 @@ export function mergeTranscriptPage(
 
     const kept = current.rows.filter((row) => row.seq < coverage.lo || row.seq > coverage.hi);
     const merged = byId(kept);
-    for (const row of fetched) merged.set(row.id, row);
+    const held = byId(current.rows);
+    for (const row of fetched) {
+        // A page fetched before a live edit and merged after it must not bring the old version back.
+        const previous = held.get(row.id);
+        const keepPrevious = previous !== undefined && previous.seq === row.seq && rowUpdatedAt(previous) > rowUpdatedAt(row);
+        merged.set(row.id, keepPrevious ? previous : row);
+    }
     return enforceCaps({
         v: 1,
         rows: sortAscending([...merged.values()]),
@@ -392,11 +443,12 @@ async function safeUpdate(
 export async function fetchTranscriptPageWithCache(
     params: FetchTranscriptPageWithCacheParams,
 ): Promise<ApiSessionMessagesResponse> {
-    const { page, purpose, store, scopeKey, fetchNetwork, onCacheEvent } = params;
+    const { page, purpose, scopeKey, fetchNetwork, onCacheEvent } = params;
     const now = params.now ?? Date.now;
-    if (!store || !scopeKey || !isTranscriptPageCacheEligible(page.requestPath)) {
+    if (!params.store || !scopeKey || !isTranscriptPageCacheEligible(page.requestPath)) {
         return fetchNetwork(page);
     }
+    const store = writesUntilCleared(params.store, cacheGeneration);
     const key = buildTranscriptStreamCacheKey({
         scopeKey,
         sessionId: params.sessionId,
@@ -404,6 +456,8 @@ export async function fetchTranscriptPageWithCache(
         sidechainId: page.sidechainId,
     });
     const limit = resolveLimit(page);
+    // Live rows not yet written are part of what the device holds.
+    await flushLiveRowsOfStream(params.store, key);
 
     const fetchAndStore = async (): Promise<ApiSessionMessagesResponse> => {
         const response = await fetchNetwork(page);
@@ -427,7 +481,7 @@ export async function fetchTranscriptPageWithCache(
     if (purpose === 'older' && page.direction === 'older') {
         const query = readQuery(page.requestPath);
         const beforeSeq = query ? readFiniteInteger(query, 'beforeSeq') : null;
-        if (beforeSeq !== null) {
+        if (beforeSeq !== null && !streamsWithUncheckedEdits.has(key)) {
             const record = await safeRead(store, key, onCacheEvent, purpose);
             const cached = record ? readDescendingPageFromCache(record, beforeSeq, limit) : null;
             if (cached) {
@@ -486,12 +540,18 @@ export async function fetchTranscriptPageWithCache(
                     beforeSeq: anchorSeq,
                     afterSeq: fromSeq,
                 });
-            } catch {
-                // A server without `changedAfter` rejects `afterSeq` with `beforeSeq` (400). Any other
-                // failure is treated the same way: skip the shortcut and take a plain latest page.
-                scopesWithoutChangedAfter.add(scopeKey);
+            } catch (error) {
                 onCacheEvent?.({ kind: 'miss', purpose });
-                return fetchLatestAndReset();
+                if (readHttpStatus(error) === 400) {
+                    // A server without `changedAfter` rejects `afterSeq` with `beforeSeq`.
+                    scopesWithoutChangedAfter.add(scopeKey);
+                    return fetchLatestAndReset();
+                }
+                // Offline, timeout, auth refresh, 5xx: this says nothing about the server. Keep the
+                // device copy, take a plain latest page (whose failure surfaces as it would without
+                // the cache), and read older pages from the network until a check succeeds.
+                streamsWithUncheckedEdits.add(key);
+                return fetchAndStore();
             }
             if (typeof changed.changedAfter !== 'number') {
                 // The server ignored the filter: it cannot report edits, so do not answer from rows.
@@ -547,6 +607,8 @@ export async function fetchTranscriptPageWithCache(
         afterSeq = coverage.hi;
     }
 
+    // Every row below the tail was checked for edits and every tail row was refetched.
+    streamsWithUncheckedEdits.delete(key);
     // Every row the cache holds is now current up to the newest edit seen in these responses.
     const observedAt = maxUpdatedAt(observed);
     const changedAt = observedAt === undefined ? recordChangedAt : Math.max(recordChangedAt, observedAt);
@@ -598,10 +660,147 @@ function patchEditedRows(record: TranscriptPageCacheRecordV1, edited: readonly A
     return rows ? { ...record, rows } : record;
 }
 
+/** A live row waits this long after the last one for its stream before it is written, */
+export const LIVE_ROW_FLUSH_DELAY_MS = 2_000;
+/** and never longer than this after the first one, so a long streamed reply still gets written. */
+export const LIVE_ROW_FLUSH_MAX_DELAY_MS = 10_000;
+
+type LiveRow = Readonly<{ row: ApiMessage; member: boolean }>;
+type PendingLiveStream = {
+    readonly key: string;
+    readonly generation: number;
+    readonly firstAt: number;
+    /** The latest version of each row, by id. */
+    readonly rows: Map<string, LiveRow>;
+    timer: ReturnType<typeof setTimeout> | null;
+};
+const pendingLiveStreams = new Map<TranscriptPageCacheStore, Map<string, PendingLiveStream>>();
+const liveFlushesInFlight = new Map<TranscriptPageCacheStore, Map<string, Promise<void>>>();
+
+function sameRowVersion(left: ApiMessage, right: ApiMessage): boolean {
+    return rowUpdatedAt(left) === rowUpdatedAt(right)
+        && (left.sidechainId ?? null) === (right.sidechainId ?? null)
+        && JSON.stringify(left.content) === JSON.stringify(right.content);
+}
+
 /**
- * Patch a row that a live socket event delivered. Only rows the cache already holds are
- * replaced; coverage is never extended from a socket event, because a socket event cannot prove
- * that no other row was missed.
+ * Apply live rows to a stream record. `member` says whether the row belongs to this stream (its
+ * sidechain matches). Returns `record` itself when nothing changes.
+ *
+ * - a held row is replaced by a newer version, or removed when it moved to another stream;
+ * - a row at seq `hi + 1` extends coverage by one seq (seq is unique per session, so a row of
+ *   another stream at that seq proves this stream has none there), and is appended if it belongs;
+ * - a member row inside `[lo, hi]` that the record lacks is inserted (it moved into this stream).
+ * Coverage never grows past a seq that a live row did not prove.
+ */
+export function applyLiveTranscriptRows(
+    record: TranscriptPageCacheRecordV1,
+    liveRows: readonly LiveRow[],
+): TranscriptPageCacheRecordV1 {
+    let rows: ApiMessage[] | null = null;
+    let hi = record.hi;
+    const ordered = [...liveRows].sort((left, right) => left.row.seq - right.row.seq);
+    for (const { row, member } of ordered) {
+        const current: ApiMessage[] = rows ?? record.rows;
+        const index = current.findIndex((cached) => cached.id === row.id);
+        if (index >= 0) {
+            const previous = current[index]!;
+            if (previous.seq !== row.seq || rowUpdatedAt(row) < rowUpdatedAt(previous)) continue;
+            if (!member) {
+                rows = current.slice();
+                rows.splice(index, 1);
+                continue;
+            }
+            if (sameRowVersion(previous, row)) continue;
+            rows = current.slice();
+            rows[index] = row;
+            continue;
+        }
+        if (row.seq === hi + 1) {
+            hi = row.seq;
+            if (member) rows = [...current, row];
+            continue;
+        }
+        if (member && row.seq >= record.lo && row.seq <= hi) {
+            rows = sortAscending([...current, row]);
+        }
+    }
+    if (rows === null && hi === record.hi) return record;
+    return enforceCaps({ ...record, rows: rows ?? record.rows, hi });
+}
+
+function flushPendingLiveStream(store: TranscriptPageCacheStore, pending: PendingLiveStream): Promise<void> {
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = null;
+    const streams = pendingLiveStreams.get(store);
+    if (streams?.get(pending.key) === pending) streams.delete(pending.key);
+    if (streams?.size === 0) pendingLiveStreams.delete(store);
+    const liveRows = [...pending.rows.values()];
+    const previousFlush = liveFlushesInFlight.get(store)?.get(pending.key) ?? Promise.resolve();
+    const flush = previousFlush.then(() => store.update(pending.key, (current) => {
+        if (cacheGeneration !== pending.generation) return current;
+        if (!isUsableTranscriptPageCacheRecord(current)) return current;
+        return applyLiveTranscriptRows(current, liveRows);
+    })).catch(() => {
+        // Best effort: the next session open revalidates the tail anyway.
+    });
+    let flushes = liveFlushesInFlight.get(store);
+    if (!flushes) {
+        flushes = new Map();
+        liveFlushesInFlight.set(store, flushes);
+    }
+    flushes.set(pending.key, flush);
+    void flush.finally(() => {
+        if (flushes!.get(pending.key) === flush) flushes!.delete(pending.key);
+        if (flushes!.size === 0 && liveFlushesInFlight.get(store) === flushes) liveFlushesInFlight.delete(store);
+    });
+    return flush;
+}
+
+/** Write the live rows waiting for one stream now, and wait for writes already running. */
+async function flushLiveRowsOfStream(store: TranscriptPageCacheStore, key: string): Promise<void> {
+    const pending = pendingLiveStreams.get(store)?.get(key);
+    if (pending) await flushPendingLiveStream(store, pending);
+    else await liveFlushesInFlight.get(store)?.get(key);
+}
+
+/** Write every live row still waiting (app going to the background, tests). Never throws. */
+export async function flushLiveTranscriptRows(): Promise<void> {
+    const flushes: Promise<void>[] = [];
+    for (const [store, streams] of [...pendingLiveStreams.entries()]) {
+        for (const pending of [...streams.values()]) flushes.push(flushPendingLiveStream(store, pending));
+    }
+    for (const streams of liveFlushesInFlight.values()) flushes.push(...streams.values());
+    await Promise.all(flushes);
+}
+
+function queueLiveRow(store: TranscriptPageCacheStore, key: string, liveRow: LiveRow): void {
+    const now = Date.now();
+    let streams = pendingLiveStreams.get(store);
+    if (!streams) {
+        streams = new Map();
+        pendingLiveStreams.set(store, streams);
+    }
+    let pending = streams.get(key);
+    if (!pending) {
+        pending = { key, generation: cacheGeneration, firstAt: now, rows: new Map(), timer: null };
+        streams.set(key, pending);
+    }
+    const queued = pending.rows.get(liveRow.row.id);
+    if (!queued || rowUpdatedAt(liveRow.row) >= rowUpdatedAt(queued.row)) pending.rows.set(liveRow.row.id, liveRow);
+    if (pending.timer) clearTimeout(pending.timer);
+    const delay = Math.max(0, Math.min(LIVE_ROW_FLUSH_DELAY_MS, pending.firstAt + LIVE_ROW_FLUSH_MAX_DELAY_MS - now));
+    const target = pending;
+    pending.timer = setTimeout(() => {
+        void flushPendingLiveStream(store, target);
+    }, delay);
+}
+
+/**
+ * Note a row that a live socket event delivered (new or edited). Rows are collected per stream
+ * and written after LIVE_ROW_FLUSH_DELAY_MS of quiet (at most LIVE_ROW_FLUSH_MAX_DELAY_MS after
+ * the first), only the latest version of each row; a stream that would not change is not
+ * written. See `applyLiveTranscriptRows` for what a live row may change.
  */
 export async function noteLiveTranscriptRow(params: Readonly<{
     store: TranscriptPageCacheStore | null;
@@ -612,28 +811,9 @@ export async function noteLiveTranscriptRow(params: Readonly<{
     const { store, scopeKey, sessionId, row } = params;
     if (!store || !scopeKey) return;
     const sidechainId = typeof row.sidechainId === 'string' && row.sidechainId.length > 0 ? row.sidechainId : null;
-    const keys = [
-        buildTranscriptStreamCacheKey({ scopeKey, sessionId, scope: 'all' }),
-        sidechainId
-            ? buildTranscriptStreamCacheKey({ scopeKey, sessionId, scope: 'sidechain', sidechainId })
-            : buildTranscriptStreamCacheKey({ scopeKey, sessionId, scope: 'main' }),
-    ];
-    for (const key of keys) {
-        try {
-            await store.update(key, (current) => {
-                if (!current) return current;
-                const index = current.rows.findIndex((cached) => cached.id === row.id);
-                if (index < 0) return current;
-                const previous = current.rows[index]!;
-                const previousUpdatedAt = previous.updatedAt ?? previous.createdAt;
-                const nextUpdatedAt = row.updatedAt ?? row.createdAt;
-                if (nextUpdatedAt < previousUpdatedAt) return current;
-                const rows = current.rows.slice();
-                rows[index] = row;
-                return { ...current, rows };
-            });
-        } catch {
-            // Best effort: the next session open revalidates the tail anyway.
-        }
+    queueLiveRow(store, buildTranscriptStreamCacheKey({ scopeKey, sessionId, scope: 'all' }), { row, member: true });
+    queueLiveRow(store, buildTranscriptStreamCacheKey({ scopeKey, sessionId, scope: 'main' }), { row, member: sidechainId === null });
+    if (sidechainId) {
+        queueLiveRow(store, buildTranscriptStreamCacheKey({ scopeKey, sessionId, scope: 'sidechain', sidechainId }), { row, member: true });
     }
 }

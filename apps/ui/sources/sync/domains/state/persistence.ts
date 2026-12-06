@@ -1,5 +1,6 @@
 import { MMKV } from 'react-native-mmkv';
 import { Platform } from 'react-native';
+import { discardTranscriptPageCacheWrites } from '../../engine/sessions/persistentTranscriptPageCache';
 import { clearNativeTranscriptPageCacheFiles } from '../../engine/sessions/persistentTranscriptPageCacheNativeFiles';
 import { z } from 'zod';
 import { ACCOUNT_SETTING_ARTIFACTS } from '../settings/settings';
@@ -1729,6 +1730,8 @@ export function saveProfile(profile: Profile) {
 
 export function clearPersistence(): void | Promise<void> {
     const mmkv = getPersistenceStorage();
+    // Transcript cache writes still pending or running must not land after the clear.
+    discardTranscriptPageCacheWrites();
     if (Platform.OS === 'web') {
         return (async () => {
             const { discardSessionDraftPersistenceWrites } = await import('../../ops/sessionDrafts/sessionDraftPersistenceStorage');

@@ -84,6 +84,9 @@ export async function readTranscriptForExport(params: HostedTranscriptExport): P
             shouldContinue: params.shouldContinue,
             applyMessages: (_sessionId, messages) => { pages.push(messages); },
             log,
+            // An export reads the server's current rows: the device copy's older pages skip the
+            // edit check, and an export must not fill the cache with streams nobody is viewing.
+            transcriptPageCache: null,
         });
         if (result.skippedSuperseded) throw new Error('Transcript export canceled');
         loaded += result.debugDecryptStats.toDecrypt;
