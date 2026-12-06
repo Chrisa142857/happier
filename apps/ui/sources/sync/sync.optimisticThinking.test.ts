@@ -27,6 +27,14 @@ vi.mock('react-native', async () => {
 
 const getEndpointSupervisorForServerMock = vi.hoisted(() => vi.fn<EndpointSupervisorLookup>(() => null));
 const acquireEndpointSupervisorMock = vi.hoisted(() => vi.fn<EndpointSupervisorAcquire>());
+// These tests count pending-queue requests. The device transcript cache reads its store before a
+// page request goes out, so a transcript load started by one test would reach the request spy of the
+// next; keep the cache out of this file.
+vi.mock('@/sync/engine/sessions/persistentTranscriptPageCacheStore', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('@/sync/engine/sessions/persistentTranscriptPageCacheStore')>()),
+    resolveTranscriptPageCacheStore: () => null,
+}));
+
 vi.mock('@/sync/runtime/connectivity/endpointSupervisorPool', async (importOriginal) => {
     const actual = await importOriginal<typeof import('@/sync/runtime/connectivity/endpointSupervisorPool')>();
     return {
