@@ -56,6 +56,29 @@ function memoryFs(): TranscriptCacheFileSystem & { files: Map<string, string>; w
     return fs;
 }
 
+/** memoryFs with the rename and listing the native adapter has; `written` logs every file written. */
+function memoryFsWithRename() {
+    const fs = memoryFs();
+    const written: string[] = [];
+    const writeText = fs.writeText;
+    return Object.assign(fs, {
+        written,
+        writeText: async (name: string, text: string) => {
+            written.push(name);
+            await writeText(name, text);
+        },
+        rename: async (from: string, to: string) => {
+            await Promise.resolve();
+            if (fs.files.has(to)) throw new Error('destination exists');
+            const text = fs.files.get(from);
+            if (text === undefined) throw new Error('source missing');
+            fs.files.delete(from);
+            fs.files.set(to, text);
+        },
+        list: async () => [...fs.files.keys()],
+    });
+}
+
 /**
  * Minimal stand-in for expo-file-system's `File`, `Directory` and `Paths`, enough to run the
  * native adapter: paths are strings, contents live in a map.
@@ -75,6 +98,11 @@ function fakeExpo() {
             directories.delete(this.uri);
             for (const key of [...files.keys()]) if (key.startsWith(`${this.uri}/`)) files.delete(key);
         }
+        list() {
+            return [...files.keys()]
+                .filter((key) => key.startsWith(`${this.uri}/`) && !key.slice(this.uri.length + 1).includes('/'))
+                .map((key) => new File(this, key.slice(this.uri.length + 1)));
+        }
     }
     class File {
         readonly uri: string;
@@ -85,6 +113,13 @@ function fakeExpo() {
             this.uri = `${parent.uri}/${name}`;
         }
         get exists() { return files.has(this.uri); }
+        get name() { return this.uri.slice(this.uri.lastIndexOf('/') + 1); }
+        rename(newName: string) {
+            const target = `${this.uri.slice(0, this.uri.lastIndexOf('/'))}/${newName}`;
+            if (files.has(target)) throw new Error('destination exists');
+            files.set(target, files.get(this.uri)!);
+            files.delete(this.uri);
+        }
         create() {
             const dir = this.uri.slice(0, this.uri.lastIndexOf('/'));
             if (!directories.has(dir)) throw new Error('directory missing');
@@ -97,8 +132,9 @@ function fakeExpo() {
         async text() { return files.get(this.uri) ?? ''; }
         delete() { files.delete(this.uri); }
     }
-    const Paths = { document: new Directory('file:///documents') };
+    const Paths = { document: new Directory('file:///documents'), cache: new Directory('file:///caches') };
     directories.add('file:///documents');
+    directories.add('file:///caches');
     return { files, directories, expo: { Directory, File, Paths } as never };
 }
 
@@ -192,7 +228,7 @@ describe('file-backed transcript cache store (native)', () => {
         const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
 
         await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage });
-        expect(directories.has('file:///documents/happier-transcript-cache')).toBe(true);
+        expect(directories.has('file:///caches/happier-transcript-cache')).toBe(true);
         expect([...files.keys()].some((key) => key.endsWith('/index.json'))).toBe(true);
         const stored = [...files.entries()].find(([key]) => !key.endsWith('/index.json'))![1];
         // Content is written as the server sent it (ciphertext for E2EE sessions).
@@ -227,5 +263,66 @@ describe('file-backed transcript cache store (native)', () => {
         const store = createFileTranscriptPageCacheStore({ fs, maxStreams: 1, now: () => 10 });
         await store.update('new', () => mergeTranscriptPage(null, [row(1)], { lo: 0, hi: Infinity }, 0));
         expect(JSON.parse(fs.files.get('index.json')!)).toEqual({ [transcriptCacheFileName('new')]: [10, 'new'] });
+    });
+
+    it('keeps the cache out of backed-up storage and deletes the old documents folder', async () => {
+        const { expo, files, directories } = fakeExpo();
+        directories.add('file:///documents/happier-transcript-cache');
+        files.set('file:///documents/happier-transcript-cache/index.json', '{}');
+        const fs = createExpoTranscriptCacheFileSystem(expo)!;
+        expect(directories.has('file:///documents/happier-transcript-cache')).toBe(false);
+        expect([...files.keys()].some((key) => key.startsWith('file:///documents/'))).toBe(false);
+        const store = createFileTranscriptPageCacheStore({ fs, maxStreams: 10 });
+        await store.update('a', () => mergeTranscriptPage(null, range(1, 3), { lo: 0, hi: Infinity }, 1));
+        expect([...files.keys()].every((key) => key.startsWith('file:///caches/happier-transcript-cache/'))).toBe(true);
+    });
+
+    it('reads an empty cache when the OS emptied the cache folder', async () => {
+        const { expo, directories } = fakeExpo();
+        const fs = createExpoTranscriptCacheFileSystem(expo)!;
+        const store = createFileTranscriptPageCacheStore({ fs, maxStreams: 10 });
+        await store.update('a', () => mergeTranscriptPage(null, range(1, 3), { lo: 0, hi: Infinity }, 1));
+        new (expo as { Directory: new (parent: string, name?: string) => { delete: () => void } }).Directory('file:///caches', 'happier-transcript-cache').delete();
+        expect(directories.has('file:///caches/happier-transcript-cache')).toBe(false);
+        expect(await store.read('a')).toBeNull();
+        await store.update('b', () => mergeTranscriptPage(null, range(1, 3), { lo: 0, hi: Infinity }, 1));
+        expect(await store.read('b')).not.toBeNull();
+    });
+
+    it('never writes index.json in place, and reads the index a crash left in the temp file', async () => {
+        const fs = memoryFsWithRename();
+        const store = createFileTranscriptPageCacheStore({ fs, maxStreams: 10, now: () => 7 });
+        await store.update('a', () => mergeTranscriptPage(null, [row(1)], { lo: 0, hi: Infinity }, 0));
+        expect(fs.written).not.toContain('index.json');
+        expect(JSON.parse(fs.files.get('index.json')!)).toEqual({ [transcriptCacheFileName('a')]: [7, 'a'] });
+
+        // A crash after index.json was removed and before the rename: only the temp file is left.
+        fs.files.set('index.next.json', fs.files.get('index.json')!);
+        fs.files.delete('index.json');
+        const reopened = createFileTranscriptPageCacheStore({ fs, maxStreams: 10 });
+        expect(await reopened.read('a')).not.toBeNull();
+        await reopened.removeWhere!((key) => key === 'a');
+        expect(fs.files.has(transcriptCacheFileName('a'))).toBe(false);
+    });
+
+    it('deletes stream files that a lost or unreadable index no longer accounts for', async () => {
+        const fs = memoryFsWithRename();
+        const first = createFileTranscriptPageCacheStore({ fs, maxStreams: 10 });
+        await first.update('a', () => mergeTranscriptPage(null, [row(1)], { lo: 0, hi: Infinity }, 0));
+        await first.update('b', () => mergeTranscriptPage(null, [row(1)], { lo: 0, hi: Infinity }, 0));
+        fs.files.set('index.json', '{"t-0000');
+        const next = createFileTranscriptPageCacheStore({ fs, maxStreams: 10 });
+        expect(await next.read('a')).toBeNull();
+        expect([...fs.files.keys()].filter((name) => /^t-/.test(name))).toEqual([]);
+    });
+
+    it('takes a deleted stream out of the index', async () => {
+        const fs = memoryFs();
+        const store = createFileTranscriptPageCacheStore({ fs, maxStreams: 10 });
+        await store.update('a', () => mergeTranscriptPage(null, [row(1)], { lo: 0, hi: Infinity }, 0));
+        await store.update('b', () => mergeTranscriptPage(null, [row(1)], { lo: 0, hi: Infinity }, 0));
+        await store.update('a', () => null);
+        expect(fs.files.has(transcriptCacheFileName('a'))).toBe(false);
+        expect(Object.keys(JSON.parse(fs.files.get('index.json')!))).toEqual([transcriptCacheFileName('b')]);
     });
 });

@@ -75,6 +75,8 @@ export async function updateBrowserRecord<T>(
                 }
                 const next = update(request.result);
                 result = next.result;
+                // Writing back the value that is already stored changes nothing; skip the write.
+                if (next.value === request.result) return;
                 if (next.value === undefined) store.delete(key);
                 else store.put(next.value, key);
             } catch (error) {

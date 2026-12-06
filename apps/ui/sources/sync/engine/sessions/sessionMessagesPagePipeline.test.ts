@@ -4,10 +4,11 @@ import type { ApiMessage } from '@/sync/api/types/apiTypes';
 import { syncPerformanceTelemetry } from '@/sync/runtime/syncPerformanceTelemetry';
 import type { NormalizedMessage } from '@/sync/typesRaw';
 
-import { runSessionMessagesPagePipeline } from './sessionMessagesPagePipeline';
+import { runSessionMessagesPagePipeline, SessionMessagesPageHttpError } from './sessionMessagesPagePipeline';
 import {
     buildTranscriptStreamCacheKey,
     mergeTranscriptPage,
+    resetChangedAfterSupportForTests,
     type TranscriptPageCacheRecordV1,
     type TranscriptPageCacheStore,
 } from './persistentTranscriptPageCache';
@@ -399,5 +400,73 @@ describe('runSessionMessagesPagePipeline', () => {
         expect(result.applied).toBe(30);
         expect(paths[paths.length - 1]).toBe('/v1/sessions/s1/messages?scope=main');
         expect(records.has(key)).toBe(false);
+    });
+
+    it('reports the HTTP status of a failed page, so only a 400 edit check turns the check off', async () => {
+        resetChangedAfterSupportForTests();
+        const server = Array.from({ length: 60 }, (_, index) => buildEncryptedApiMessage({ id: `m${index + 1}`, seq: index + 1 }));
+        const decryptMessages = async (messages: ApiMessage[]) => messages.map((message) => buildTextContent(message));
+        const run = async (checkStatus: number, scopeKey: string) => {
+            const records = new Map<string, TranscriptPageCacheRecordV1>();
+            const key = buildTranscriptStreamCacheKey({ scopeKey, sessionId: 's1', scope: 'main' });
+            records.set(key, { ...mergeTranscriptPage(null, server, { lo: 0, hi: Infinity }, 0), changedAt: 10_000 });
+            const store: TranscriptPageCacheStore = {
+                read: async (k) => structuredClone(records.get(k) ?? null),
+                update: async (k, update) => {
+                    const next = update(structuredClone(records.get(k) ?? null));
+                    if (next) records.set(k, next);
+                    else records.delete(k);
+                },
+            };
+            const paths: string[] = [];
+            const request = async (path: string) => {
+                paths.push(path);
+                const query = new URLSearchParams(path.split('?')[1]);
+                if (query.has('changedAfter') && paths.length === 1) {
+                    return new Response(JSON.stringify({ error: 'Invalid parameters' }), { status: checkStatus });
+                }
+                if (query.has('changedAfter')) {
+                    return new Response(JSON.stringify({ messages: [], hasMore: false, changedAfter: Number(query.get('changedAfter')) }));
+                }
+                if (query.has('afterSeq')) {
+                    const after = Number(query.get('afterSeq'));
+                    return new Response(JSON.stringify({ messages: server.filter((m) => m.seq > after), hasMore: false }));
+                }
+                return new Response(JSON.stringify({ messages: server.slice().reverse(), hasMore: false }));
+            };
+            const open = () => runSessionMessagesPagePipeline({
+                sessionId: 's1',
+                purpose: 'initial',
+                page: { direction: 'initial', requestPath: '/v1/sessions/s1/messages?scope=main', scope: 'main' },
+                lifecyclePolicy: 'suppress',
+                getSessionEncryption: () => ({ decryptMessages }),
+                request,
+                sessionReceivedMessages: new Map<string, Map<string, number>>(),
+                applyMessages: () => {},
+                log: { log: () => {} },
+                transcriptPageCache: { store, scopeKey },
+            });
+            await open();
+            const second = paths.length;
+            await open();
+            return paths.slice(second).some((path) => path.includes('changedAfter='));
+        };
+        expect(await run(400, 'scope-400')).toBe(false);
+        expect(await run(503, 'scope-503')).toBe(true);
+
+        const failed = runSessionMessagesPagePipeline({
+            sessionId: 's1',
+            purpose: 'initial',
+            page: { direction: 'initial', requestPath: '/v1/sessions/s1/messages?scope=main', scope: 'main' },
+            lifecyclePolicy: 'suppress',
+            getSessionEncryption: () => ({ decryptMessages }),
+            request: async () => new Response('<html>Bad gateway</html>', { status: 502 }),
+            sessionReceivedMessages: new Map<string, Map<string, number>>(),
+            applyMessages: () => {},
+            log: { log: () => {} },
+            transcriptPageCache: null,
+        });
+        await expect(failed).rejects.toBeInstanceOf(SessionMessagesPageHttpError);
+        await expect(failed).rejects.toMatchObject({ httpStatus: 502 });
     });
 });

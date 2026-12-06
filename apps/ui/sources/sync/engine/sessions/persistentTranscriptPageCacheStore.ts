@@ -2,9 +2,15 @@ import { Platform } from 'react-native';
 
 import { getActiveServerAccountScope } from '@/sync/domains/scope/activeServerAccountScope';
 import { serverAccountScopeKeySuffix } from '@/sync/domains/scope/serverAccountScope';
+import { areServerProfileIdentifiersEquivalent } from '@/sync/domains/server/serverProfiles';
 import { deleteBrowserRecord, readBrowserRecord, updateBrowserRecord } from '@/sync/domains/state/browserRecordStorage';
+import { readRegisteredStorageState } from '@/sync/domains/state/storageStateReaderBridge';
 
-import type { TranscriptPageCacheRecordV1, TranscriptPageCacheStore } from './persistentTranscriptPageCache';
+import {
+    currentTranscriptPageCacheGeneration,
+    type TranscriptPageCacheRecordV1,
+    type TranscriptPageCacheStore,
+} from './persistentTranscriptPageCache';
 import { createFileTranscriptPageCacheStore, isOutOfSpaceError } from './persistentTranscriptPageCacheFileStore';
 import {
     createExpoTranscriptCacheFileSystem,
@@ -81,21 +87,25 @@ async function evictOldestStreams(keepKey: string): Promise<number> {
 const browserTranscriptPageCacheStore: TranscriptPageCacheStore = {
     read: async (key) => parseRecord(await readBrowserRecord(RECORD_PREFIX + key)),
     update: async (key, update) => {
+        const generation = currentTranscriptPageCacheGeneration();
+        // `present` is whether the stream exists after the write; null when nothing was written.
         const write = () => updateBrowserRecord(RECORD_PREFIX + key, (raw) => {
             const current = parseRecord(raw);
             const next = update(current);
-            if (next === current) return { value: raw, result: false };
-            return { value: next ? JSON.stringify(next) : undefined, result: true };
+            if (next === current) return { value: raw, result: null };
+            return { value: next ? JSON.stringify(next) : undefined, result: next !== null };
         });
-        let changed: boolean;
+        let present: boolean | null;
         try {
-            changed = await write();
+            present = await write();
         } catch (error) {
             // Storage full: drop the least recently used half of the other streams, then retry once.
             if (!isOutOfSpaceError(error) || (await evictOldestStreams(key)) === 0) throw error;
-            changed = await write();
+            present = await write();
         }
-        if (changed) await touchIndex(key, true).catch(() => undefined);
+        // After a logout the index is gone with the rest; do not write it back.
+        if (present === null || generation !== currentTranscriptPageCacheGeneration()) return;
+        await touchIndex(key, present).catch(() => undefined);
     },
     removeWhere: async (matches) => {
         const removed = await updateBrowserRecord(INDEX_KEY, (raw) => {
@@ -119,7 +129,7 @@ function resolveNativeStore(): TranscriptPageCacheStore | null {
     return nativeStore;
 }
 
-/** IndexedDB on web, one file per stream in the app's documents directory on iOS and Android. */
+/** IndexedDB on web, one file per stream in the app's cache directory on iOS and Android. */
 export function resolveTranscriptPageCacheStore(): TranscriptPageCacheStore | null {
     if (isDisabledByFlag()) return null;
     if (Platform.OS === 'ios' || Platform.OS === 'android') return resolveNativeStore();
@@ -128,8 +138,30 @@ export function resolveTranscriptPageCacheStore(): TranscriptPageCacheStore | nu
     return browserTranscriptPageCacheStore;
 }
 
-/** Rows are kept per server and account, so a different sign-in never sees them. */
-export function resolveTranscriptPageCacheScopeKey(): string | null {
+/** The server this device's state says a session lives on, when it names one. */
+function readSessionServerId(sessionId: string): string | null {
+    const state = readRegisteredStorageState();
+    if (!state) return null;
+    const direct = state.sessions?.[sessionId]?.serverId;
+    if (typeof direct === 'string' && direct.trim()) return direct.trim();
+    for (const [serverId, items] of Object.entries(state.sessionListViewDataByServerId ?? {})) {
+        if (!Array.isArray(items)) continue;
+        if (items.some((item) => item?.type === 'session' && item.session.id === sessionId)) return serverId.trim() || null;
+    }
+    return null;
+}
+
+/**
+ * Rows are kept per server and account, so a different sign-in never sees them. With a session,
+ * null when that session's requests go to a server other than the active one (see
+ * `resolvePreferredServerIdForSessionId`): the key would name the wrong server, so no cache.
+ */
+export function resolveTranscriptPageCacheScopeKey(sessionId?: string): string | null {
     const scope = getActiveServerAccountScope();
-    return scope ? serverAccountScopeKeySuffix(scope) : null;
+    if (!scope) return null;
+    if (sessionId !== undefined) {
+        const sessionServerId = readSessionServerId(sessionId);
+        if (sessionServerId && !areServerProfileIdentifiersEquivalent(sessionServerId, scope.serverId)) return null;
+    }
+    return serverAccountScopeKeySuffix(scope);
 }
