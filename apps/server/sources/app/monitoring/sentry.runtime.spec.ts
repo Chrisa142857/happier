@@ -31,7 +31,7 @@ it("exports native profiles and redacted telemetry through the configured SDK", 
         const password = randomUUID();
         const token = randomUUID();
         const pinoMarker = randomUUID();
-        initializeServerSentry({
+        await initializeServerSentry({
             SENTRY_DSN: `http://public@127.0.0.1:${address.port}/1`,
             SENTRY_ENABLE_LOGS: "true",
             SENTRY_TRACES_SAMPLE_RATE: "1",

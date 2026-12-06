@@ -15,6 +15,7 @@ describe("app/monitoring/sentry (request exception capture)", () => {
             captureException,
         }));
         const { captureFastifyExceptionForSentry } = await import("./sentry");
+        await (await import("./sentryModule")).loadSentryModule();
 
         captureFastifyExceptionForSentry(new Error("boom"), {
             method: "GET",

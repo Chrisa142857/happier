@@ -1,14 +1,15 @@
-import * as Sentry from "@sentry/node";
 import { createRequire } from "node:module";
 import type { Log } from "@sentry/node";
+import type * as SentryTypes from "@sentry/node";
 
 import { parseOptionalBooleanEnv } from "@/config/env";
 import { warn } from "@/utils/logging/log";
 import { isBunRuntime } from "@/utils/runtime/isBunRuntime";
 import { redactSentryEvent, redactSentryLog } from "./sentryLogRedaction";
 import { redactPublicShareCapabilityUrl } from "@happier-dev/protocol";
+import { getActiveSentry, getLoadedSentryModule, loadSentryModule } from "./sentryModule";
 
-type Integration = Parameters<typeof Sentry.addIntegration>[0];
+type Integration = Parameters<typeof SentryTypes.addIntegration>[0];
 
 type ServerSentryConfig = {
     dsn: string;
@@ -120,12 +121,16 @@ export function resolveServerSentryConfig(env: NodeJS.ProcessEnv): ServerSentryC
     };
 }
 
-export function initializeServerSentry(env: NodeJS.ProcessEnv): void {
+export async function initializeServerSentry(env: NodeJS.ProcessEnv): Promise<void> {
     // Avoid re-initializing Sentry (important when entrypoints initialize Sentry before importing the server runtime).
-    if (Sentry.getClient()) return;
+    if (getLoadedSentryModule()?.getClient()) return;
 
     const resolved = resolveServerSentryConfig(env);
     if (!resolved) return;
+
+    // Only load @sentry/node when a DSN is configured; it is a large dependency tree.
+    const Sentry = await loadSentryModule();
+    if (Sentry.getClient()) return;
 
     cachedConfig = resolved;
     const shouldConfigureIntegrations = resolved.tracesSampleRate > 0 || resolved.profileSessionSampleRate > 0 || resolved.enableLogs;
@@ -190,7 +195,8 @@ export function captureFastifyExceptionForSentry(error: unknown, request: {
     headers?: Record<string, unknown> | undefined;
 }): void {
     // If Sentry isn't initialized, avoid any work.
-    if (!Sentry.getClient()) return;
+    const Sentry = getActiveSentry();
+    if (!Sentry) return;
 
     const method = typeof request.method === "string" ? request.method : "unknown";
     const url = typeof request.url === "string" ? request.url : "";

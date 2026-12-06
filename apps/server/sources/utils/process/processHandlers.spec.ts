@@ -78,6 +78,8 @@ describe("registerProcessHandlers", () => {
 
             vi.resetModules();
             const { registerProcessHandlers } = await import("./processHandlers");
+            // The server loads @sentry/node only once Sentry is set up; load the mocked module here.
+            await (await import("@/app/monitoring/sentryModule")).loadSentryModule();
             registerProcessHandlers();
 
             addedListeners = capture.afterCapture();
@@ -111,6 +113,8 @@ describe("registerProcessHandlers", () => {
 
             vi.resetModules();
             const { registerProcessHandlers } = await import("./processHandlers");
+            // The server loads @sentry/node only once Sentry is set up; load the mocked module here.
+            await (await import("@/app/monitoring/sentryModule")).loadSentryModule();
             registerProcessHandlers();
 
             addedListeners = capture.afterCapture();
