@@ -59,6 +59,21 @@ describe('API conditional GET', () => {
         });
     });
 
+    it('sends a 304 with no body headers and the same Vary as the 200', async () => {
+        await withApp(async (app) => {
+            const first = await app.inject({ url: '/v2/sessions', headers: { authorization: 'Bearer a', 'accept-encoding': 'br' } });
+            const second = await app.inject({
+                url: '/v2/sessions',
+                headers: { authorization: 'Bearer a', 'accept-encoding': 'br', 'if-none-match': String(first.headers.etag) },
+            });
+            expect(second.statusCode).toBe(304);
+            expect(second.headers['content-length']).toBeUndefined();
+            expect(second.headers['content-type']).toBeUndefined();
+            const varyOf = (value: unknown) => String(value).toLowerCase().split(',').map((v) => v.trim()).sort();
+            expect(varyOf(second.headers.vary)).toEqual(varyOf(first.headers.vary));
+        });
+    });
+
     it('leaves no-store, non-GET, error and non-API responses alone', async () => {
         await withApp(async (app) => {
             for (const [method, url] of [['GET', '/v1/no-store'], ['POST', '/v2/sessions'], ['GET', '/v1/missing'], ['GET', '/not-api']] as const) {

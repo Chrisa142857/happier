@@ -15,6 +15,9 @@ import { isServerApiRequestPath } from './serverApiPath';
  * match can never serve stale or another account's data. Clients that never send `If-None-Match`
  * (the CLI, fetches with `cache: 'no-store'`) see no change apart from the two headers.
  */
+/** @fastify/compress default threshold, kept by enableApiCompression. */
+const COMPRESSION_THRESHOLD_BYTES = 1024;
+
 export function enableApiEtag(app: FastifyInstance<any, any, any, any>, env: NodeJS.ProcessEnv = process.env): void {
     if (!isEgressSavingsEnabled(env)) return;
     app.addHook('onSend', async (request, reply, payload) => {
@@ -38,7 +41,18 @@ export function enableApiEtag(app: FastifyInstance<any, any, any, any>, env: Nod
         if (matchesIfNoneMatch(request.headers['if-none-match'], etag)) {
             reply.code(304);
             reply.removeHeader('content-length');
-            return '';
+            reply.removeHeader('content-type');
+            // The 200 carries `Vary: accept-encoding` once its body passes the compression threshold;
+            // a 304 must repeat it (RFC 9110 15.4.5) though its empty body is never compressed.
+            const bodyBytes = typeof payload === 'string' ? Buffer.byteLength(payload) : payload.length;
+            if (bodyBytes >= COMPRESSION_THRESHOLD_BYTES) {
+                const current = String(reply.getHeader('vary') ?? '');
+                if (!/(^|,)\s*accept-encoding\s*(,|$)/i.test(current)) {
+                    reply.header('vary', current ? `${current}, accept-encoding` : 'accept-encoding');
+                }
+            }
+            // `null`, not '', so Fastify does not put `Content-Length: 0` back on the 304.
+            return null;
         }
         return payload;
     });
