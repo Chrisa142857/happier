@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
+    catchupFetchesInc,
+    catchupReturnedInc,
     checkSessionAccess,
     createSessionRouteTestBuilder,
     resetSessionRouteMocks,
@@ -96,5 +98,26 @@ describe("sessionRoutes v1 messages changedAfter", () => {
         expect(withRole.reply.code).toHaveBeenCalledWith(400);
 
         expect(sessionMessageFindMany).not.toHaveBeenCalled();
+    });
+
+    it("rejects a changedAfter past the largest valid Date at the schema", async () => {
+        const route = await createSessionRouteTestBuilder("GET", "/v1/sessions/:sessionId/messages");
+        const querystring = (route.app.routes.get("GET /v1/sessions/:sessionId/messages") as any).opts.schema.querystring;
+        expect(querystring.safeParse({ changedAfter: "8640000000000000" }).success).toBe(true);
+        expect(querystring.safeParse({ changedAfter: "8640000000000001" }).success).toBe(false);
+        expect(querystring.safeParse({ changedAfter: "1e300" }).success).toBe(false);
+    });
+
+    it("does not count an edit catch-up as an afterSeq follow-up fetch", async () => {
+        checkSessionAccess.mockResolvedValue({ level: "owner" });
+        sessionMessageFindMany.mockResolvedValue([]);
+        catchupFetchesInc.mockClear();
+        catchupReturnedInc.mockClear();
+        const route = await createSessionRouteTestBuilder("GET", "/v1/sessions/:sessionId/messages");
+        await route.invoke({ params: { sessionId: "s1" }, query: { changedAfter: 7, afterSeq: 10 } });
+        expect(catchupFetchesInc).not.toHaveBeenCalled();
+        expect(catchupReturnedInc).not.toHaveBeenCalled();
+        await route.invoke({ params: { sessionId: "s1" }, query: { afterSeq: 10 } });
+        expect(catchupFetchesInc).toHaveBeenCalledTimes(1);
     });
 });
