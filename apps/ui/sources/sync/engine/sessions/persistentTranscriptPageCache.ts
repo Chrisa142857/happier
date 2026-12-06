@@ -476,14 +476,23 @@ export async function fetchTranscriptPageWithCache(
                 q.set('changedAfter', String(changedAfter));
                 q.set('limit', String(CHANGED_PAGE_LIMIT));
             });
-            const changed = await fetchNetwork({
-                ...page,
-                direction: 'older',
-                requestPath: changedPath,
-                limit: CHANGED_PAGE_LIMIT,
-                beforeSeq: anchorSeq,
-                afterSeq: fromSeq,
-            });
+            let changed: ApiSessionMessagesResponse;
+            try {
+                changed = await fetchNetwork({
+                    ...page,
+                    direction: 'older',
+                    requestPath: changedPath,
+                    limit: CHANGED_PAGE_LIMIT,
+                    beforeSeq: anchorSeq,
+                    afterSeq: fromSeq,
+                });
+            } catch {
+                // A server without `changedAfter` rejects `afterSeq` with `beforeSeq` (400). Any other
+                // failure is treated the same way: skip the shortcut and take a plain latest page.
+                scopesWithoutChangedAfter.add(scopeKey);
+                onCacheEvent?.({ kind: 'miss', purpose });
+                return fetchLatestAndReset();
+            }
             if (typeof changed.changedAfter !== 'number') {
                 // The server ignored the filter: it cannot report edits, so do not answer from rows.
                 scopesWithoutChangedAfter.add(scopeKey);
