@@ -56,6 +56,10 @@ function fakeServer(initialRows: ApiMessage[], options: Readonly<{ supportsChang
         const afterSeq = query.get('afterSeq');
         const beforeSeq = query.get('beforeSeq');
         const changedAfter = query.get('changedAfter');
+        if (afterSeq !== null && beforeSeq !== null && !(changedAfter !== null && supportsChangedAfter)) {
+            // A stock server rejects the pair with 400, which the page fetch surfaces as a thrown error.
+            throw new Error('400: beforeSeq and afterSeq are mutually exclusive');
+        }
         if (changedAfter !== null && supportsChangedAfter) {
             const changed = rows
                 .filter((r) => (beforeSeq === null || r.seq < Number(beforeSeq))
@@ -279,6 +283,25 @@ describe('persistent transcript page cache', () => {
         const store = memoryStore();
         const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
         await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        server.setRows(server.rows().map((r) => (r.seq === 260 ? row(260, 'edited-260', at(400)) : r)));
+
+        const second = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(second.messages.find((r) => r.seq === 260)?.content).toEqual(row(260, 'edited-260').content);
+        expect(server.requests[server.requests.length - 1]).toBe(initialPage().requestPath);
+
+        const third = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        expect(server.requests.slice(third)).toEqual([initialPage().requestPath]);
+    });
+
+    it('drops the device copy when a stock server rejects the edit check, and stops asking', async () => {
+        const server = fakeServer(range(1, 300), { supportsChangedAfter: false });
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope-stock', fetchNetwork: server.fetchNetwork } as const;
+        // Two pages, so the device copy starts above seq 1 and the edit check sends afterSeq with beforeSeq.
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect([...store.records.values()][0]!.lo).toBeGreaterThanOrEqual(1);
         server.setRows(server.rows().map((r) => (r.seq === 260 ? row(260, 'edited-260', at(400)) : r)));
 
         const second = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
