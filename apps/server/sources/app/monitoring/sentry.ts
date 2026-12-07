@@ -242,7 +242,15 @@ export async function flushServerSentry(timeoutMs: number): Promise<void> {
     const Sentry = getActiveSentry();
     if (!Sentry) return;
     try {
-        await Sentry.close(timeoutMs);
+        // NodeClient.close waits for the trace provider's shutdown with no timeout of its own.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+            Sentry.close(timeoutMs),
+            new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, timeoutMs);
+                timer.unref?.();
+            }),
+        ]).finally(() => clearTimeout(timer));
     } catch {
         // Best effort: shutdown must not fail because a report could not be sent.
     }

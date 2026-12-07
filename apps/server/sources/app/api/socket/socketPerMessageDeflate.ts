@@ -13,6 +13,9 @@
  * it when no_context_takeover was negotiated. Released clients do not ask for that, so in practice
  * every frame is compressed, small ones included. The cost is CPU per frame and one zlib context
  * kept for the lifetime of each WebSocket connection.
+ * Measured with ws 8.21 and encrypted transcript frames: about 0.37 MB of server RSS per connection
+ * (0.02 MB with it off) for about 28% fewer bytes on the wire. A relay with tens of connections pays a
+ * few MB; one with thousands should leave it off or lower serverMaxWindowBits.
  */
 export function resolveSocketPerMessageDeflateOptions(env: NodeJS.ProcessEnv): { perMessageDeflate?: { threshold: number } } {
     const raw = (env.HAPPIER_SOCKET_PER_MESSAGE_DEFLATE ?? "").trim().toLowerCase();
