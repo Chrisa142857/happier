@@ -105,15 +105,28 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
         parseIndex(await fs.readText(INDEX_FILE)) ?? (fs.rename ? parseIndex(await fs.readText(INDEX_TEMP_FILE)) : null)
     );
     const readIndex = async (): Promise<Record<string, IndexEntry>> => (await loadIndex()) ?? {};
-    const writeIndex = async (index: Record<string, IndexEntry>): Promise<void> => {
+    // Index changes take the cache generation their write started in. A logout clears the folder
+    // at any await, and a later write would recreate it: so the generation is checked again right
+    // before each step that writes, and once it changed nothing more is written.
+    const isCleared = (generation: number) => generation !== currentTranscriptPageCacheGeneration();
+    const writeIndex = async (index: Record<string, IndexEntry>, generation: number): Promise<void> => {
         const text = JSON.stringify(index);
+        if (isCleared(generation)) return;
         if (!fs.rename) {
             await fs.writeText(INDEX_FILE, text);
             return;
         }
         // Never leave a half-written index.json: write a temp file, then swap it in.
         await fs.writeText(INDEX_TEMP_FILE, text);
+        if (isCleared(generation)) {
+            await fs.remove(INDEX_TEMP_FILE).catch(() => undefined);
+            return;
+        }
         await fs.remove(INDEX_FILE);
+        if (isCleared(generation)) {
+            await fs.remove(INDEX_TEMP_FILE).catch(() => undefined);
+            return;
+        }
         await fs.rename(INDEX_TEMP_FILE, INDEX_FILE);
     };
 
@@ -132,17 +145,13 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
         return ready;
     };
 
-    // Index changes take the cache generation their write started in and re-check it once they
-    // hold the index: a logout that cleared the folder since must not get an index back.
-    const isCleared = (generation: number) => generation !== currentTranscriptPageCacheGeneration();
-
     const touchIndex = (name: string, key: string, generation: number) => serialize(INDEX_FILE, async (): Promise<string[]> => {
         if (isCleared(generation)) return [];
         const index = await readIndex();
         index[name] = [now(), key];
         const entries = Object.entries(index).sort((left, right) => right[1][0] - left[1][0]);
         const dropped = entries.slice(maxStreams).map(([droppedName]) => droppedName);
-        await writeIndex(Object.fromEntries(entries.slice(0, maxStreams)));
+        await writeIndex(Object.fromEntries(entries.slice(0, maxStreams)), generation);
         return dropped;
     });
 
@@ -151,7 +160,7 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
         const index = await readIndex();
         if (!(name in index)) return;
         delete index[name];
-        await writeIndex(index);
+        await writeIndex(index, generation);
     });
 
     const evictOldest = async (keepName: string, generation: number): Promise<number> => {
@@ -164,7 +173,7 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
             const drop = others.slice(0, Math.max(1, Math.ceil(others.length / 2))).map(([name]) => name);
             if (drop.length === 0) return drop;
             for (const name of drop) delete index[name];
-            await writeIndex(index).catch(() => undefined);
+            await writeIndex(index, generation).catch(() => undefined);
             return drop;
         });
         for (const name of dropped) {
@@ -187,6 +196,8 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
             const write = () => serialize(name, async (): Promise<boolean | null> => {
                 if (isCleared(generation)) return null;
                 const current = parseStored(await fs.readText(name), key);
+                // A logout during the read: writing now would recreate the cleared folder.
+                if (isCleared(generation)) return null;
                 const next = update(current);
                 if (next === current) return null;
                 if (next === null) await fs.remove(name);
@@ -216,7 +227,9 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
         },
         removeWhere: async (matches) => {
             await whenReady();
+            const generation = currentTranscriptPageCacheGeneration();
             const removed = await serialize(INDEX_FILE, async () => {
+                if (isCleared(generation)) return [];
                 const index = await readIndex();
                 const drop: string[] = [];
                 for (const [name, entry] of Object.entries(index)) {
@@ -224,7 +237,7 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
                 }
                 if (drop.length === 0) return drop;
                 for (const name of drop) delete index[name];
-                await writeIndex(index);
+                await writeIndex(index, generation);
                 return drop;
             });
             for (const name of removed) {

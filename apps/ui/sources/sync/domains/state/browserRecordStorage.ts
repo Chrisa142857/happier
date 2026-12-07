@@ -142,3 +142,18 @@ export async function listBrowserRecords(prefix: string): Promise<Map<string, st
         transaction.onerror = () => reject(transaction.error);
     });
 }
+
+/** Keys of the records whose key starts with `prefix`, without reading their values. */
+export async function listBrowserRecordKeys(prefix: string): Promise<string[]> {
+    const database = await openDatabase();
+    return new Promise((resolve, reject) => {
+        const transaction = database.transaction(STORE, 'readonly');
+        const request = transaction.objectStore(STORE).getAllKeys();
+        transaction.oncomplete = () => {
+            const keys = request.result as IDBValidKey[];
+            resolve(keys.filter((key): key is string => typeof key === 'string' && key.startsWith(prefix)));
+        };
+        transaction.onabort = () => reject(transaction.error ?? new Error('Browser record listing aborted.'));
+        transaction.onerror = () => reject(transaction.error);
+    });
+}

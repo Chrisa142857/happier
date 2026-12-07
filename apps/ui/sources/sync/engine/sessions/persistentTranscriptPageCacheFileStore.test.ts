@@ -356,4 +356,37 @@ describe('file-backed transcript cache store (native)', () => {
         const index = JSON.parse(fs.files.get('index.json') ?? '{}') as Record<string, unknown>;
         expect(Object.keys(index)).not.toContain(transcriptCacheFileName(keyB));
     });
+
+    it('writes no index back when a logout happens while an index change is reading the index', async () => {
+        const memory = memoryFs();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let held = false;
+        const fs = Object.assign(memory, {
+            rename: async (from: string, to: string) => {
+                await Promise.resolve();
+                memory.files.set(to, memory.files.get(from)!);
+                memory.files.delete(from);
+            },
+            readText: async (name: string) => {
+                if (name === 'index.json' && !held) {
+                    held = true;
+                    await gate;
+                }
+                await Promise.resolve();
+                return memory.files.get(name) ?? null;
+            },
+        });
+        const store = createFileTranscriptPageCacheStore({ fs, maxStreams: 10 });
+        const key = buildTranscriptStreamCacheKey({ scopeKey: 'scope', sessionId: 'a', scope: 'main' });
+        const writing = store.update(key, () => mergeTranscriptPage(null, range(1, 3), { lo: 0, hi: Infinity }, 1));
+        for (let i = 0; i < 50 && !held; i += 1) await Promise.resolve();
+        expect(held).toBe(true);
+
+        discardTranscriptPageCacheWrites();
+        fs.files.clear();
+        release();
+        await writing;
+        expect([...fs.files.keys()]).toEqual([]);
+    });
 });
