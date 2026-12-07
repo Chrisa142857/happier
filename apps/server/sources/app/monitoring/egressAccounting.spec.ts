@@ -66,3 +66,24 @@ describe("socket permessage-deflate option", () => {
         })).toEqual({ perMessageDeflate: { threshold: 256 } });
     });
 });
+
+describe("socket egress by client", () => {
+    it("keeps only known client types in the key", async () => {
+        vi.stubEnv("HAPPIER_EGRESS_REPORT_INTERVAL_MS", "60000");
+        resetEgressCounters();
+        const { trackSocketEgress } = await import("./egressAccounting");
+        const listeners: Array<(packet: { type?: string; data?: unknown }) => void> = [];
+        const fakeSocket = (clientType: unknown) => {
+            const socket = { conn: { on: (_event: string, listener: (packet: { type?: string; data?: unknown }) => void) => listeners.push(listener) } };
+            trackSocketEgress(socket as never, { clientType: clientType as string, userAgent: undefined });
+        };
+        fakeSocket("user-scoped");
+        fakeSocket("x".repeat(5000));
+        fakeSocket({ nested: true });
+        for (const listener of listeners) listener({ type: "message", data: '2["ping"]' });
+        const keys = (buildEgressReport().socketByClient as Array<{ key: string }>).map((entry) => entry.key).sort();
+        expect(keys).toEqual(["other/unknown", "user-scoped/unknown"]);
+        resetEgressCounters();
+        vi.unstubAllEnvs();
+    });
+});

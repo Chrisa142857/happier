@@ -105,9 +105,13 @@ export function enableHttpEgressAccounting(app: FastifyInstance<any, any, any, a
     ensureReportTimer();
 }
 
+const KNOWN_CLIENT_TYPES: ReadonlySet<unknown> = new Set(["user-scoped", "session-scoped", "machine-scoped"]);
+
 export function trackSocketEgress(socket: Socket, meta: { clientType: string; userAgent: string | undefined }): void {
     if (resolveEgressReportIntervalMs() === null) return;
-    const clientKey = `${meta.clientType}/${classifyUserAgent(meta.userAgent)}`;
+    // clientType comes from the handshake unchecked; keep only the known kinds as key parts.
+    const clientType = KNOWN_CLIENT_TYPES.has(meta.clientType) ? meta.clientType : "other";
+    const clientKey = `${clientType}/${classifyUserAgent(meta.userAgent)}`;
     const engineSocket = socket.conn as unknown as {
         on(event: "packetCreate", listener: (packet: { type?: string; data?: unknown }) => void): void;
     };
