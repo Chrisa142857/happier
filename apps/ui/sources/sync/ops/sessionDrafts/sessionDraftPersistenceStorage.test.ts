@@ -105,4 +105,43 @@ describe('browser draft persistence', () => {
         await env.storage.flush();
         expect(JSON.parse(env.durable.get(scopeKey)!)).toEqual({ v: 2, replicas: { draft: { text: 'second edit' }, other: { text: 'another tab' } } });
     });
+
+    it('frees space the transcript cache holds and retries once when a draft write is refused over quota', async () => {
+        const durable = new Map<string, string>();
+        let quotaFull = false;
+        const released: unknown[] = [];
+        let canRelease = true;
+        const storage = createSessionDraftPersistenceStorage({
+            legacy: { getAllKeys: () => [], getString: () => undefined, delete: () => undefined },
+            records: {
+                list: async () => new Map(durable),
+                update: async (key, update) => {
+                    if (quotaFull) throw Object.assign(new Error('The quota has been exceeded.'), { name: 'QuotaExceededError' });
+                    const next = update(durable.get(key));
+                    if (next.value === undefined) durable.delete(key);
+                    else durable.set(key, next.value);
+                    return next.result;
+                },
+                releaseSpace: async (error) => {
+                    released.push(error);
+                    if (!canRelease) return false;
+                    quotaFull = false;
+                    return true;
+                },
+            },
+        });
+        await storage.prepare();
+        quotaFull = true;
+        storage.set(scopeKey, record('saved after the cache made room'));
+        await storage.flush();
+        expect(durable.get(scopeKey)).toBe(record('saved after the cache made room'));
+        expect(released).toHaveLength(1);
+
+        // Nothing to free: the quota error surfaces and the draft is kept for a later retry.
+        quotaFull = true;
+        canRelease = false;
+        storage.set(scopeKey, record('still pending'));
+        await expect(storage.flush()).rejects.toThrow('quota');
+        expect(storage.getString(scopeKey)).toBe(record('still pending'));
+    });
 });

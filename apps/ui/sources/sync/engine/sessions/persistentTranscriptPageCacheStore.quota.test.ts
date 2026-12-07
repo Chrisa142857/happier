@@ -9,6 +9,7 @@ vi.mock('@/sync/domains/state/browserRecordStorage', () => {
     const size = () => [...disk.records.values()].reduce((sum, value) => sum + value.length, 0);
     return {
         readBrowserRecord: async (key: string) => disk.records.get(key),
+        listBrowserRecordKeys: async (prefix: string) => [...disk.records.keys()].filter((key) => key.startsWith(prefix)),
         deleteBrowserRecord: async (key: string) => { disk.records.delete(key); },
         updateBrowserRecord: async <T,>(key: string, update: (current: string | undefined) => { value: string | undefined; result: T }) => {
             const next = update(disk.records.get(key));

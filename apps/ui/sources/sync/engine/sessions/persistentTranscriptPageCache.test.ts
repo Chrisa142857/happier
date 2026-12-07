@@ -10,6 +10,7 @@ import {
     flushLiveTranscriptRows,
     LIVE_ROW_FLUSH_DELAY_MS,
     LIVE_ROW_FLUSH_MAX_DELAY_MS,
+    isTranscriptStreamEditCheckedThisRun,
     markTranscriptCacheEditChecksStale,
     mergeTranscriptPage,
     noteLiveTranscriptRow,
@@ -808,21 +809,35 @@ describe('persistent transcript page cache: second review round', () => {
         expect(coverageOfResponse(`${base}?scope=main&afterSeq=3`, { messages: [], hasMore: 'no' } as unknown as ApiSessionMessagesResponse)).toBeNull();
     });
 
-    it('drops a row that moved to a sidechain while the app was closed, checking edits across all streams', async () => {
-        const server = scopedServer(range(1, 100));
+    it('checks edits in the stream\'s own scope, so edits of other streams cost nothing', async () => {
+        // A sparse sidechain: every 10th row is sc1, the rest is main.
+        const rows = range(1, 2000).map((r) => (r.seq % 10 === 0 ? inSidechain(r.seq, 'sc1') : r));
+        const server = scopedServer(rows);
         const store = memoryStore();
         const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
-        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(50) });
-        expect(store.records.get(mainKey)!.rows.some((r) => r.id === 'id-60')).toBe(true);
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: sidechainPage('sc1', 150) });
+        const before = store.records.get(sidechainKey('sc1'))!;
+        expect(before.lo).toBe(510);
 
-        server.setRows(server.rows().map((r) => (r.seq === 60 ? inSidechain(60, 'sc1', at(300)) : r)));
+        // Every main row was streamed (edited) since, and one sc1 row.
+        server.setRows(server.rows().map((r) => {
+            if (r.seq === 700) return inSidechain(700, 'sc1', at(5_000));
+            return r.sidechainId ? r : row(r.seq, `edited-${r.seq}`, at(5_000));
+        }));
         resetChangedAfterSupportForTests();
         const start = server.requests.length;
-        const reopened = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(20) });
-        const editCheck = server.requests.slice(start).find((path) => path.includes('changedAfter='))!;
-        expect(new URLSearchParams(editCheck.split('?')[1]).get('scope')).toBe('all');
-        expect(reopened.messages.map((r) => r.seq)[0]).toBe(100);
-        expect(store.records.get(mainKey)!.rows.some((r) => r.id === 'id-60')).toBe(false);
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: sidechainPage('sc1', 20) });
+        const editChecks = server.requests.slice(start).filter((path) => path.includes('changedAfter='));
+        expect(editChecks).toHaveLength(1);
+        const query = new URLSearchParams(editChecks[0]!.split('?')[1]);
+        expect(query.get('scope')).toBe('sidechain');
+        expect(query.get('sidechainId')).toBe('sc1');
+        const after = store.records.get(sidechainKey('sc1'))!;
+        // Patched, not reset to one page.
+        expect(after.lo).toBe(510);
+        expect(after.rows.every((r) => r.sidechainId === 'sc1')).toBe(true);
+        expect(after.rows.find((r) => r.seq === 700)?.updatedAt).toBe(at(5_000));
+        expect(isTranscriptStreamEditCheckedThisRun(sidechainKey('sc1'))).toBe(true);
     });
 
     it('adds a row that moved into a sidechain while the app was closed', async () => {
@@ -929,7 +944,8 @@ describe('persistent transcript page cache: second review round', () => {
         });
         expect(Date.now() - startedAt).toBeLessThan(1_000);
         expect(page.messages[0]!.seq).toBe(100);
-        expect(events.filter((event) => event.kind === 'error' && event.reason === 'timeout')).toHaveLength(2);
+        // The read timed out; nothing is written on top of a copy that could not be read.
+        expect(events.filter((event) => event.kind === 'error' && event.reason === 'timeout')).toHaveLength(1);
     });
 
     it('takes the page from the network alone when waiting live rows cannot be written', async () => {
@@ -955,5 +971,158 @@ describe('persistent transcript page cache: second review round', () => {
         expect(server.requests.length).toBe(count + 1);
         expect(reads).not.toHaveBeenCalled();
         expect(events).toEqual([{ kind: 'error', purpose: 'initial', reason: 'timeout' }]);
+    });
+});
+
+describe('persistent transcript page cache: third review round', () => {
+    beforeEach(() => resetChangedAfterSupportForTests());
+    afterEach(() => {
+        discardTranscriptPageCacheWrites();
+    });
+    const mainKey = 'scope|2:s1|main|';
+    const sidechainKey = (id: string) => `scope|2:s1|sidechain|${id}`;
+    const inSidechain = (seq: number, sidechainId: string, updatedAt = at(seq)): ApiMessage => ({ ...row(seq, `sc${seq}`, updatedAt), sidechainId });
+    const sidechainPage = (sidechainId: string, limit = 40): TranscriptPageRequest => ({
+        direction: 'initial',
+        requestPath: `${base}?scope=sidechain&limit=${limit}&sidechainId=${sidechainId}`,
+        scope: 'sidechain',
+        sidechainId,
+    });
+    const text = (r: ApiMessage | undefined) => (r?.content as { c: string } | undefined)?.c;
+    const queryOf = (path: string) => new URLSearchParams(path.split('?')[1] ?? '');
+    /** The server's reply with `hasMore` left out, for requests `pick` selects. */
+    const withoutHasMore = (
+        fetchNetwork: (page: TranscriptPageRequest) => Promise<ApiSessionMessagesResponse>,
+        pick: (query: URLSearchParams) => boolean,
+    ) => async (page: TranscriptPageRequest): Promise<ApiSessionMessagesResponse> => {
+        const response = await fetchNetwork(page);
+        if (!pick(queryOf(page.requestPath))) return response;
+        const { hasMore: _hasMore, ...rest } = response;
+        return rest as unknown as ApiSessionMessagesResponse;
+    };
+
+    it('serves the latest page from the network and writes nothing when the stored copy cannot be read', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, store, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, store, purpose: 'older', page: olderPage(251) });
+        const before = structuredClone(store.records.get(mainKey)!);
+        expect(before.lo).toBe(201);
+        const stuck = () => new Promise<TranscriptPageCacheRecordV1 | null>(() => undefined);
+        const failing = async (): Promise<TranscriptPageCacheRecordV1 | null> => { throw new Error('read failed'); };
+        for (const read of [stuck, failing]) {
+            const update = vi.fn(store.update);
+            const events: Array<{ kind: string; reason?: string }> = [];
+            const page = await fetchTranscriptPageWithCache({
+                ...common,
+                store: { read, update },
+                purpose: 'initial',
+                page: initialPage(),
+                storageTimeoutMs: 20,
+                onCacheEvent: (event) => events.push(event),
+            });
+            expect(page.messages[0]!.seq).toBe(300);
+            expect(update).not.toHaveBeenCalled();
+            expect(events.map((event) => event.kind)).toEqual(['error', 'miss']);
+        }
+        // The accumulated history is still there.
+        expect(store.records.get(mainKey)).toEqual(before);
+    });
+
+    it('vouches for nothing when the tail revalidation does not say whether more rows exist', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope' } as const;
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        markTranscriptCacheEditChecksStale();
+        const changedAtBefore = store.records.get(mainKey)!.changedAt;
+        server.setRows(server.rows().map((r) => (r.seq === 260 ? row(260, 'edited-260', at(900)) : r)));
+        const fetchNetwork = withoutHasMore(server.fetchNetwork, (q) => q.has('afterSeq') && !q.has('changedAfter'));
+        const page = await fetchTranscriptPageWithCache({ ...common, fetchNetwork, purpose: 'initial', page: initialPage() });
+        expect(page.messages[0]!.seq).toBe(300);
+        expect(text(page.messages.find((r) => r.seq === 260))).toBe('edited-260');
+        // The edit check alone (row 260) does not raise the mark, and the stream is not vouched for.
+        expect(store.records.get(mainKey)!.changedAt).toBe(changedAtBefore);
+        expect(isTranscriptStreamEditCheckedThisRun(mainKey)).toBe(false);
+    });
+
+    it('does not take an edit check reply without a boolean hasMore as complete', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope' } as const;
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'older', page: olderPage(251) });
+        expect(store.records.get(mainKey)!.lo).toBe(201);
+        const fetchNetwork = withoutHasMore(server.fetchNetwork, (q) => q.has('changedAfter'));
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork, purpose: 'initial', page: initialPage() });
+        // Treated as too many edits: the stream starts over from the latest page.
+        expect(store.records.get(mainKey)!.lo).toBe(251);
+    });
+
+    it('keeps a sidechain in use among the streams live rows reach, and stops vouching for one dropped', async () => {
+        const server = scopedServer(range(1, 60).map((r) => inSidechain(r.seq, 'sc0')));
+        const store = memoryStore();
+        await fetchTranscriptPageWithCache({ sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: sidechainPage('sc0') });
+        expect(isTranscriptStreamEditCheckedThisRun(sidechainKey('sc0'))).toBe(true);
+        const live = (seq: number, sidechainId: string) => noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: inSidechain(seq, sidechainId) });
+        for (let i = 1; i <= 31; i += 1) await live(100 + i, `sc${i}`);
+        // sc0 is in use again: it is now the most recently used, so sc1 is the one dropped.
+        await live(200, 'sc0');
+        await live(300, 'sc32');
+        expect(isTranscriptStreamEditCheckedThisRun(sidechainKey('sc0'))).toBe(true);
+        for (let i = 33; i <= 64; i += 1) await live(300 + i, `sc${i}`);
+        expect(isTranscriptStreamEditCheckedThisRun(sidechainKey('sc0'))).toBe(false);
+    });
+
+    it('stops answering older pages from the device copy when live rows could not be written', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        await fetchTranscriptPageWithCache({ sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        expect(isTranscriptStreamEditCheckedThisRun(mainKey)).toBe(true);
+        const failing: TranscriptPageCacheStore = { read: store.read, update: async () => { throw new Error('disk error'); } };
+        await noteLiveTranscriptRow({ store: failing, scopeKey: 'scope', sessionId: 's1', row: row(301) });
+        await flushLiveTranscriptRows();
+        expect(isTranscriptStreamEditCheckedThisRun(mainKey)).toBe(false);
+    });
+
+    it('after a reconnect, checks a stream with one small request on its first older page, then answers from the device', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        markTranscriptCacheEditChecksStale();
+        server.setRows(server.rows().map((r) => (r.seq === 220 ? row(220, 'edited-220', at(400)) : r)));
+
+        let count = server.requests.length;
+        const older = await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(count + 1);
+        const check = queryOf(server.requests[count]!);
+        expect(check.get('changedAfter')).not.toBeNull();
+        expect(check.get('limit')).toBe('50');
+        expect(older.messages).toHaveLength(50);
+        expect(text(older.messages.find((r) => r.seq === 220))).toBe('edited-220');
+        expect(text(store.records.get(mainKey)!.rows.find((r) => r.seq === 220))).toBe('edited-220');
+
+        count = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(count);
+    });
+
+    it('takes the older page from the network when the lazy check finds more edits than one page', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        markTranscriptCacheEditChecksStale();
+        server.setRows(server.rows().map((r) => (r.seq >= 201 ? row(r.seq, `edited-${r.seq}`, at(900)) : r)));
+
+        const count = server.requests.length;
+        const older = await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(count + 2);
+        expect(older.messages.every((r) => text(r) === `edited-${r.seq}`)).toBe(true);
+        expect(isTranscriptStreamEditCheckedThisRun(mainKey)).toBe(false);
     });
 });

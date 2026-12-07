@@ -8,10 +8,30 @@ const PREFIX = 'session-drafts-repository-v1:';
 type RecordUpdate = (current: string | undefined) => { value: string | undefined; result: string | undefined };
 type Dependencies = {
     legacy: { getAllKeys(): string[]; getString(key: string): string | undefined; delete(key: string): void };
-    records: { list(): Promise<Map<string, string>>; update(key: string, update: RecordUpdate): Promise<string | undefined> };
+    records: {
+        list(): Promise<Map<string, string>>;
+        update(key: string, update: RecordUpdate): Promise<string | undefined>;
+        /**
+         * A write failed with `error`: free space shared with the drafts (the transcript cache)
+         * when that error says storage is full. True when anything was freed, and the write is
+         * then retried once.
+         */
+        releaseSpace?(error: unknown): Promise<boolean>;
+    };
 };
 
-export function createSessionDraftPersistenceStorage({ legacy, records }: Dependencies) {
+export function createSessionDraftPersistenceStorage({ legacy, records: recordStore }: Dependencies) {
+    const records = {
+        list: () => recordStore.list(),
+        update: async (key: string, update: RecordUpdate): Promise<string | undefined> => {
+            try {
+                return await recordStore.update(key, update);
+            } catch (error) {
+                if (!recordStore.releaseSpace || !(await recordStore.releaseSpace(error).catch(() => false))) throw error;
+                return recordStore.update(key, update);
+            }
+        },
+    };
     const values = new Map<string, string>();
     const dirty = new Map<string, string | undefined>();
     const previousRequested = new Map<string, string>();
@@ -123,6 +143,12 @@ export function getSessionDraftPersistenceStorage() {
         records: {
             list: () => listBrowserRecords(PREFIX),
             update: updateBrowserRecord,
+            // The transcript cache shares this IndexedDB store and the origin's quota; loaded
+            // only when a write was refused.
+            releaseSpace: async (error) => {
+                const { releaseTranscriptPageCacheBrowserStorage } = await import('@/sync/engine/sessions/persistentTranscriptPageCacheStore');
+                return releaseTranscriptPageCacheBrowserStorage(error);
+            },
         },
     });
     return browserStorage;
