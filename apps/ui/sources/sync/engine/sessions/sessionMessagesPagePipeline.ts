@@ -235,6 +235,7 @@ function recordTranscriptPageCacheTelemetry(event: TranscriptPageCacheEvent): vo
         miss: event.kind === 'miss' ? 1 : 0,
         stored: event.kind === 'stored' ? 1 : 0,
         error: event.kind === 'error' ? 1 : 0,
+        timeout: event.reason === 'timeout' ? 1 : 0,
         rowsFromCache: event.rowsFromCache ?? 0,
         rowsFromNetwork: event.rowsFromNetwork ?? 0,
     }));

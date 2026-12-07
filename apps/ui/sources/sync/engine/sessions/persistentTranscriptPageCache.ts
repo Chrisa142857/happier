@@ -84,17 +84,59 @@ const CHANGED_MAX_PAGES = 3;
 /** Scope keys whose server ignored `changedAfter`; the reopen shortcut is skipped for them. */
 const scopesWithoutChangedAfter = new Set<string>();
 /**
- * Streams whose last edit check failed for a reason other than an unsupported server (offline,
- * timeout, 5xx). Their older rows may be stale, so older pages come from the network until a
- * later check succeeds.
+ * Streams whose stored rows were checked against the server in this run, since the socket last
+ * reconnected and the app last came to the foreground. Older pages are answered from the device
+ * copy only for these streams: any other stream may hold rows edited while nothing was listening
+ * (app closed or in the background, socket down, a fork parent never opened in this run).
  */
-const streamsWithUncheckedEdits = new Set<string>();
+const streamsEditCheckedThisRun = new Set<string>();
+/** Bumped by `markTranscriptCacheEditChecksStale`; a check that started before it counts for nothing. */
+let editCheckEpoch = 0;
+/** Sidechain ids seen in this run, per session (`sessionStreamPrefix`), for rows that change stream. */
+const seenSidechainsBySession = new Map<string, Set<string>>();
+const MAX_SEEN_SIDECHAINS_PER_SESSION = 32;
 /** Bumped on logout; work that started before it writes nothing to the device copy. */
 let cacheGeneration = 0;
+/**
+ * How long one cache storage step may take before the fetch stops waiting for it (a hung
+ * IndexedDB transaction, a blocked file write). Reads then fall back to the network; writes keep
+ * running in the background and the page is returned without them.
+ */
+export const TRANSCRIPT_CACHE_STORAGE_TIMEOUT_MS = 1_500;
 
 export function resetChangedAfterSupportForTests(): void {
     scopesWithoutChangedAfter.clear();
-    streamsWithUncheckedEdits.clear();
+    streamsEditCheckedThisRun.clear();
+    seenSidechainsBySession.clear();
+}
+
+/**
+ * Socket reconnect, app back in the foreground: live rows may have been missed, so no stream
+ * counts as edit-checked any more. Each one is checked again on its next reopen; until then its
+ * older pages come from the network.
+ */
+export function markTranscriptCacheEditChecksStale(): void {
+    editCheckEpoch += 1;
+    streamsEditCheckedThisRun.clear();
+}
+
+/** True when the stream's stored rows were checked against the server in this run. */
+export function isTranscriptStreamEditCheckedThisRun(key: string): boolean {
+    return streamsEditCheckedThisRun.has(key);
+}
+
+const TIMED_OUT: unique symbol = Symbol('transcript cache storage timed out');
+
+/** `work`, or TIMED_OUT when it takes longer than `timeoutMs`. A late rejection is swallowed. */
+function raceStorage<T>(work: Promise<T>, timeoutMs: number): Promise<T | typeof TIMED_OUT> {
+    work.catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+        timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
+    });
+    return Promise.race([work, timeout]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+    });
 }
 
 /** The HTTP status a page fetch failed with, when the fetch reports one (`httpStatus`). */
@@ -120,7 +162,8 @@ export function discardTranscriptPageCacheWrites(): void {
         }
     }
     pendingLiveStreams.clear();
-    streamsWithUncheckedEdits.clear();
+    streamsEditCheckedThisRun.clear();
+    seenSidechainsBySession.clear();
 }
 
 /** A view of `store` whose writes become no-ops once the cache was cleared after `generation`. */
@@ -220,7 +263,9 @@ export function coverageOfResponse(requestPath: string, response: ApiSessionMess
     if (!query) return null;
     const afterSeq = readFiniteInteger(query, 'afterSeq');
     const beforeSeq = readFiniteInteger(query, 'beforeSeq');
-    const hasMore = response.hasMore === true && response.messages.length > 0;
+    // A response that does not say whether more rows exist proves nothing about coverage.
+    if (typeof response.hasMore !== 'boolean') return null;
+    const hasMore = response.hasMore && response.messages.length > 0;
     if (afterSeq !== null) {
         return { lo: afterSeq + 1, hi: hasMore ? maxSeq(response.messages) : Infinity };
     }
@@ -349,6 +394,36 @@ export function buildTranscriptStreamCacheKey(params: Readonly<{
     return `${params.scopeKey}|${params.sessionId.length}:${params.sessionId}|${params.scope}|${sidechain}`;
 }
 
+/** The part of a stream key shared by every stream of one session under one scope key. */
+function sessionStreamPrefix(scopeKey: string, sessionId: string): string {
+    return `${scopeKey}|${sessionId.length}:${sessionId}|`;
+}
+
+function normalizedSidechainId(row: ApiMessage): string | null {
+    return typeof row.sidechainId === 'string' && row.sidechainId.length > 0 ? row.sidechainId : null;
+}
+
+function noteSeenSidechain(scopeKey: string, sessionId: string, sidechainId: string | null | undefined): void {
+    if (typeof sidechainId !== 'string' || sidechainId.length === 0) return;
+    const prefix = sessionStreamPrefix(scopeKey, sessionId);
+    let seen = seenSidechainsBySession.get(prefix);
+    if (!seen) {
+        seen = new Set();
+        seenSidechainsBySession.set(prefix, seen);
+    }
+    if (seen.has(sidechainId)) return;
+    if (seen.size >= MAX_SEEN_SIDECHAINS_PER_SESSION) seen.delete(seen.values().next().value!);
+    seen.add(sidechainId);
+}
+
+/** Whether `row` belongs to the stream `scope` / `sidechainId` names. */
+function rowBelongsToStream(row: ApiMessage, scope: TranscriptPageRequest['scope'], sidechainId: string | null | undefined): boolean {
+    if (scope === 'all') return true;
+    const rowSidechain = normalizedSidechainId(row);
+    if (scope === 'main') return rowSidechain === null;
+    return rowSidechain !== null && rowSidechain === (sidechainId ?? '');
+}
+
 /** True for every stream key of `sessionId`, under any server/account scope. */
 export function isTranscriptStreamKeyForSession(key: string, sessionId: string): boolean {
     return key.includes(`|${sessionId.length}:${sessionId}|`);
@@ -374,27 +449,57 @@ export type FetchTranscriptPageWithCacheParams = Readonly<{
     fetchNetwork: (page: TranscriptPageRequest) => Promise<ApiSessionMessagesResponse>;
     now?: () => number;
     onCacheEvent?: (event: TranscriptPageCacheEvent) => void;
+    /** Defaults to TRANSCRIPT_CACHE_STORAGE_TIMEOUT_MS. */
+    storageTimeoutMs?: number;
 }>;
 
 export type TranscriptPageCacheEvent = Readonly<{
     kind: 'served' | 'revalidated' | 'miss' | 'stored' | 'error';
     purpose: TranscriptPagePurpose;
+    /** Set on an `error` when a storage step took longer than the storage timeout. */
+    reason?: 'timeout';
     rowsFromCache?: number;
     rowsFromNetwork?: number;
 }>;
 
+type StorageContext = Readonly<{
+    onCacheEvent: FetchTranscriptPageWithCacheParams['onCacheEvent'];
+    purpose: TranscriptPagePurpose;
+    timeoutMs: number;
+}>;
+
+/** The stored record, or null when it is missing, unusable, failed to load or took too long. */
 async function safeRead(
     store: TranscriptPageCacheStore,
     key: string,
-    onCacheEvent: FetchTranscriptPageWithCacheParams['onCacheEvent'],
-    purpose: TranscriptPagePurpose,
+    context: StorageContext,
 ): Promise<TranscriptPageCacheRecordV1 | null> {
     try {
-        const record = await store.read(key);
+        const record = await raceStorage(store.read(key), context.timeoutMs);
+        if (record === TIMED_OUT) {
+            context.onCacheEvent?.({ kind: 'error', purpose: context.purpose, reason: 'timeout' });
+            return null;
+        }
         return isUsableTranscriptPageCacheRecord(record) ? record : null;
     } catch {
-        onCacheEvent?.({ kind: 'error', purpose });
+        context.onCacheEvent?.({ kind: 'error', purpose: context.purpose });
         return null;
+    }
+}
+
+/** Run one write; true once it is stored. A write that takes too long keeps running unawaited. */
+async function safeWrite(work: () => Promise<void>, context: StorageContext): Promise<boolean> {
+    try {
+        const outcome = await raceStorage(work(), context.timeoutMs);
+        if (outcome === TIMED_OUT) {
+            context.onCacheEvent?.({ kind: 'error', purpose: context.purpose, reason: 'timeout' });
+            return false;
+        }
+        context.onCacheEvent?.({ kind: 'stored', purpose: context.purpose });
+        return true;
+    } catch {
+        context.onCacheEvent?.({ kind: 'error', purpose: context.purpose });
+        return false;
     }
 }
 
@@ -403,36 +508,24 @@ async function safeMerge(
     key: string,
     pages: ReadonlyArray<Readonly<{ rows: readonly ApiMessage[]; coverage: Coverage }>>,
     now: number,
-    onCacheEvent: FetchTranscriptPageWithCacheParams['onCacheEvent'],
-    purpose: TranscriptPagePurpose,
+    context: StorageContext,
     reset = false,
-): Promise<void> {
-    if (pages.length === 0) return;
-    try {
-        await store.update(key, (current) => {
-            let record = reset || !isUsableTranscriptPageCacheRecord(current) ? null : current;
-            for (const page of pages) record = mergeTranscriptPage(record, page.rows, page.coverage, now);
-            return record;
-        });
-        onCacheEvent?.({ kind: 'stored', purpose });
-    } catch {
-        onCacheEvent?.({ kind: 'error', purpose });
-    }
+): Promise<boolean> {
+    if (pages.length === 0) return false;
+    return safeWrite(() => store.update(key, (current) => {
+        let record = reset || !isUsableTranscriptPageCacheRecord(current) ? null : current;
+        for (const page of pages) record = mergeTranscriptPage(record, page.rows, page.coverage, now);
+        return record;
+    }), context);
 }
 
 async function safeUpdate(
     store: TranscriptPageCacheStore,
     key: string,
     update: (current: TranscriptPageCacheRecordV1 | null) => TranscriptPageCacheRecordV1 | null,
-    onCacheEvent: FetchTranscriptPageWithCacheParams['onCacheEvent'],
-    purpose: TranscriptPagePurpose,
-): Promise<void> {
-    try {
-        await store.update(key, (current) => update(isUsableTranscriptPageCacheRecord(current) ? current : null));
-        onCacheEvent?.({ kind: 'stored', purpose });
-    } catch {
-        onCacheEvent?.({ kind: 'error', purpose });
-    }
+    context: StorageContext,
+): Promise<boolean> {
+    return safeWrite(() => store.update(key, (current) => update(isUsableTranscriptPageCacheRecord(current) ? current : null)), context);
 }
 
 /**
@@ -448,6 +541,11 @@ export async function fetchTranscriptPageWithCache(
     if (!params.store || !scopeKey || !isTranscriptPageCacheEligible(page.requestPath)) {
         return fetchNetwork(page);
     }
+    const context: StorageContext = {
+        onCacheEvent,
+        purpose,
+        timeoutMs: params.storageTimeoutMs ?? TRANSCRIPT_CACHE_STORAGE_TIMEOUT_MS,
+    };
     const store = writesUntilCleared(params.store, cacheGeneration);
     const key = buildTranscriptStreamCacheKey({
         scopeKey,
@@ -455,15 +553,27 @@ export async function fetchTranscriptPageWithCache(
         scope: page.scope,
         sidechainId: page.sidechainId,
     });
+    if (page.scope === 'sidechain') noteSeenSidechain(scopeKey, params.sessionId, page.sidechainId);
     const limit = resolveLimit(page);
-    // Live rows not yet written are part of what the device holds.
-    await flushLiveRowsOfStream(params.store, key);
+    // Live rows not yet written are part of what the device holds. If storage does not answer,
+    // the device copy cannot be trusted for this page: take it from the network alone.
+    const flushed = await raceStorage(flushLiveRowsOfStream(params.store, key), context.timeoutMs);
+    if (flushed === TIMED_OUT) {
+        onCacheEvent?.({ kind: 'error', purpose, reason: 'timeout' });
+        return fetchNetwork(page);
+    }
+    const epochAtStart = editCheckEpoch;
+    const generationAtStart = cacheGeneration;
+    /** Every row now stored for this stream was read from the server in this run. */
+    const markEditChecked = () => {
+        if (editCheckEpoch === epochAtStart && cacheGeneration === generationAtStart) streamsEditCheckedThisRun.add(key);
+    };
 
     const fetchAndStore = async (): Promise<ApiSessionMessagesResponse> => {
         const response = await fetchNetwork(page);
         const coverage = coverageOfResponse(page.requestPath, response);
         if (coverage) {
-            await safeMerge(store, key, [{ rows: response.messages, coverage }], now(), onCacheEvent, purpose);
+            await safeMerge(store, key, [{ rows: response.messages, coverage }], now(), context);
         }
         return response;
     };
@@ -472,8 +582,8 @@ export async function fetchTranscriptPageWithCache(
     const fetchLatestAndReset = async (): Promise<ApiSessionMessagesResponse> => {
         const response = await fetchNetwork(page);
         const coverage = coverageOfResponse(page.requestPath, response);
-        if (coverage) {
-            await safeMerge(store, key, [{ rows: response.messages, coverage }], now(), onCacheEvent, purpose, true);
+        if (coverage && await safeMerge(store, key, [{ rows: response.messages, coverage }], now(), context, true)) {
+            markEditChecked();
         }
         return response;
     };
@@ -481,8 +591,8 @@ export async function fetchTranscriptPageWithCache(
     if (purpose === 'older' && page.direction === 'older') {
         const query = readQuery(page.requestPath);
         const beforeSeq = query ? readFiniteInteger(query, 'beforeSeq') : null;
-        if (beforeSeq !== null && !streamsWithUncheckedEdits.has(key)) {
-            const record = await safeRead(store, key, onCacheEvent, purpose);
+        if (beforeSeq !== null && streamsEditCheckedThisRun.has(key)) {
+            const record = await safeRead(store, key, context);
             const cached = record ? readDescendingPageFromCache(record, beforeSeq, limit) : null;
             if (cached) {
                 onCacheEvent?.({ kind: 'served', purpose, rowsFromCache: cached.messages.length, rowsFromNetwork: 0 });
@@ -501,7 +611,7 @@ export async function fetchTranscriptPageWithCache(
         && !query.has('afterSeq');
     if (!isLatestPage) return fetchAndStore();
 
-    const record = await safeRead(store, key, onCacheEvent, purpose);
+    const record = await safeRead(store, key, context);
     if (!record || record.rows.length === 0 || record.changedAt === undefined || scopesWithoutChangedAfter.has(scopeKey)) {
         onCacheEvent?.({ kind: 'miss', purpose });
         return fetchLatestAndReset();
@@ -513,8 +623,11 @@ export async function fetchTranscriptPageWithCache(
     const observed: ApiMessage[] = [];
     let working: TranscriptPageCacheRecordV1 = record;
     let networkRows = 0;
+    const belongs = (row: ApiMessage) => rowBelongsToStream(row, page.scope, page.sidechainId);
 
-    // 1. Rows below the tail that were edited since this device last looked.
+    // 1. Rows below the tail that were edited since this device last looked. The check covers
+    // every stream of the session (scope=all), so a row that moved to or from this stream while
+    // the app was closed is found too; membership is applied below.
     const edited: ApiMessage[] = [];
     if (anchorIndex > 0) {
         const changedAfter = Math.max(0, Math.trunc(recordChangedAt - CHANGED_AFTER_MARGIN_MS));
@@ -524,6 +637,8 @@ export async function fetchTranscriptPageWithCache(
         for (let pageIndex = 0; pageIndex < CHANGED_MAX_PAGES; pageIndex += 1) {
             const fromSeq = changedAfterSeq;
             const changedPath = withQuery(page.requestPath, (q) => {
+                q.set('scope', 'all');
+                q.delete('sidechainId');
                 if (fromSeq !== undefined) q.set('afterSeq', String(fromSeq));
                 else q.delete('afterSeq');
                 q.set('beforeSeq', String(anchorSeq));
@@ -536,6 +651,8 @@ export async function fetchTranscriptPageWithCache(
                     ...page,
                     direction: 'older',
                     requestPath: changedPath,
+                    scope: 'all',
+                    sidechainId: null,
                     limit: CHANGED_PAGE_LIMIT,
                     beforeSeq: anchorSeq,
                     afterSeq: fromSeq,
@@ -550,7 +667,7 @@ export async function fetchTranscriptPageWithCache(
                 // Offline, timeout, auth refresh, 5xx: this says nothing about the server. Keep the
                 // device copy, take a plain latest page (whose failure surfaces as it would without
                 // the cache), and read older pages from the network until a check succeeds.
-                streamsWithUncheckedEdits.add(key);
+                streamsEditCheckedThisRun.delete(key);
                 return fetchAndStore();
             }
             if (typeof changed.changedAfter !== 'number') {
@@ -560,7 +677,7 @@ export async function fetchTranscriptPageWithCache(
                 return fetchLatestAndReset();
             }
             edited.push(...changed.messages);
-            networkRows += changed.messages.length;
+            networkRows += changed.messages.filter(belongs).length;
             observed.push(...changed.messages);
             if (changed.hasMore !== true || changed.messages.length === 0) {
                 complete = true;
@@ -573,7 +690,7 @@ export async function fetchTranscriptPageWithCache(
             onCacheEvent?.({ kind: 'miss', purpose });
             return fetchLatestAndReset();
         }
-        working = patchEditedRows(working, edited);
+        working = applyEditedRows(working, edited, belongs);
     }
 
     // 2. Revalidate the newest cached rows and fetch anything after them.
@@ -607,30 +724,31 @@ export async function fetchTranscriptPageWithCache(
         afterSeq = coverage.hi;
     }
 
-    // Every row below the tail was checked for edits and every tail row was refetched.
-    streamsWithUncheckedEdits.delete(key);
     // Every row the cache holds is now current up to the newest edit seen in these responses.
     const observedAt = maxUpdatedAt(observed);
     const changedAt = observedAt === undefined ? recordChangedAt : Math.max(recordChangedAt, observedAt);
     const saveObserved = () => safeUpdate(store, key, (current) => {
         let next = current;
         if (!next) return next;
-        next = patchEditedRows(next, edited);
+        next = applyEditedRows(next, edited, belongs);
         // Another tab or window may have changed the record since it was read. The edit check
         // only vouches for the rows this flow read, so raise the mark only if it is that record.
         const sameBase = next.changedAt === recordChangedAt && next.lo >= record.lo;
         for (const fetchedPage of fetchedPages) next = mergeTranscriptPage(next, fetchedPage.rows, fetchedPage.coverage, now());
         return sameBase ? { ...next, changedAt } : next;
-    }, onCacheEvent, purpose);
+    }, context);
+
+    // Every row below the tail was checked for edits and every tail row was refetched; once that
+    // is stored, older pages may come from the device copy.
+    if (await saveObserved()) markEditChecked();
+    else streamsEditCheckedThisRun.delete(key);
 
     if (!exhausted) {
         // Too much is new: keep what was fetched, then take one latest page.
-        await saveObserved();
         onCacheEvent?.({ kind: 'miss', purpose });
         return fetchAndStore();
     }
 
-    await saveObserved();
     const served = readDescendingPageFromCache(working, Infinity, limit);
     if (!served) {
         onCacheEvent?.({ kind: 'miss', purpose });
@@ -645,19 +763,43 @@ export async function fetchTranscriptPageWithCache(
     return served;
 }
 
-/** Replace cached rows by id with newer server versions; rows the cache does not hold are ignored. */
-function patchEditedRows(record: TranscriptPageCacheRecordV1, edited: readonly ApiMessage[]): TranscriptPageCacheRecordV1 {
+/**
+ * Apply rows the edit check returned (any stream of the session) to a stream record. A held row
+ * is replaced by a newer version, or removed when it now belongs to another stream; a row of
+ * this stream that the record lacks but whose seq it covers is inserted (it moved into this
+ * stream). Other rows are ignored. Returns `record` itself when nothing changes.
+ */
+function applyEditedRows(
+    record: TranscriptPageCacheRecordV1,
+    edited: readonly ApiMessage[],
+    belongs: (row: ApiMessage) => boolean,
+): TranscriptPageCacheRecordV1 {
     if (edited.length === 0) return record;
-    const byIdEdited = byId(edited);
+    const heldIndex = new Map<string, number>();
+    record.rows.forEach((row, index) => heldIndex.set(row.id, index));
     let rows: ApiMessage[] | null = null;
-    for (let index = 0; index < record.rows.length; index += 1) {
-        const row = record.rows[index]!;
-        const next = byIdEdited.get(row.id);
-        if (!next || next.seq !== row.seq || rowUpdatedAt(next) < rowUpdatedAt(row)) continue;
+    const removed = new Set<string>();
+    const added: ApiMessage[] = [];
+    for (const next of edited) {
+        const index = heldIndex.get(next.id);
+        if (index === undefined) {
+            if (belongs(next) && next.seq >= record.lo && next.seq <= record.hi) added.push(next);
+            continue;
+        }
+        const previous = record.rows[index]!;
+        if (next.seq !== previous.seq || rowUpdatedAt(next) < rowUpdatedAt(previous)) continue;
+        if (!belongs(next)) {
+            removed.add(next.id);
+            continue;
+        }
         if (!rows) rows = record.rows.slice();
         rows[index] = next;
     }
-    return rows ? { ...record, rows } : record;
+    if (!rows && removed.size === 0 && added.length === 0) return record;
+    let out = rows ?? record.rows;
+    if (removed.size > 0) out = out.filter((row) => !removed.has(row.id));
+    if (added.length > 0) out = sortAscending([...out, ...added]);
+    return { ...record, rows: out };
 }
 
 /** A live row waits this long after the last one for its stream before it is written, */
@@ -810,10 +952,18 @@ export async function noteLiveTranscriptRow(params: Readonly<{
 }>): Promise<void> {
     const { store, scopeKey, sessionId, row } = params;
     if (!store || !scopeKey) return;
-    const sidechainId = typeof row.sidechainId === 'string' && row.sidechainId.length > 0 ? row.sidechainId : null;
+    const sidechainId = normalizedSidechainId(row);
     queueLiveRow(store, buildTranscriptStreamCacheKey({ scopeKey, sessionId, scope: 'all' }), { row, member: true });
     queueLiveRow(store, buildTranscriptStreamCacheKey({ scopeKey, sessionId, scope: 'main' }), { row, member: sidechainId === null });
     if (sidechainId) {
+        noteSeenSidechain(scopeKey, sessionId, sidechainId);
         queueLiveRow(store, buildTranscriptStreamCacheKey({ scopeKey, sessionId, scope: 'sidechain', sidechainId }), { row, member: true });
+    }
+    // A row can move between sidechains: every other sidechain stream seen in this run learns it
+    // is not theirs (a held copy is removed). Streams not seen in this run are caught by the edit
+    // check on their next open.
+    for (const other of seenSidechainsBySession.get(sessionStreamPrefix(scopeKey, sessionId)) ?? []) {
+        if (other === sidechainId) continue;
+        queueLiveRow(store, buildTranscriptStreamCacheKey({ scopeKey, sessionId, scope: 'sidechain', sidechainId: other }), { row, member: false });
     }
 }

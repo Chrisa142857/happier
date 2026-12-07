@@ -4,6 +4,7 @@ import type { ApiMessage, ApiSessionMessagesResponse } from '@/sync/api/types/ap
 
 import {
     buildTranscriptStreamCacheKey,
+    discardTranscriptPageCacheWrites,
     fetchTranscriptPageWithCache,
     forgetSessionTranscriptRows,
     mergeTranscriptPage,
@@ -324,5 +325,35 @@ describe('file-backed transcript cache store (native)', () => {
         await store.update('a', () => null);
         expect(fs.files.has(transcriptCacheFileName('a'))).toBe(false);
         expect(Object.keys(JSON.parse(fs.files.get('index.json')!))).toEqual([transcriptCacheFileName('b')]);
+    });
+
+    it('writes no index entry for a stream once a logout happened while the index was busy', async () => {
+        const memory = memoryFs();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const fs = Object.assign(memory, {
+            writeText: async (name: string, text: string) => {
+                if (name === 'index.json') await gate;
+                await Promise.resolve();
+                memory.files.set(name, text);
+            },
+        });
+        const store = createFileTranscriptPageCacheStore({ fs, maxStreams: 10 });
+        const keyA = buildTranscriptStreamCacheKey({ scopeKey: 'scope', sessionId: 'a', scope: 'main' });
+        const keyB = buildTranscriptStreamCacheKey({ scopeKey: 'scope', sessionId: 'b', scope: 'main' });
+        const record = mergeTranscriptPage(null, range(1, 3), { lo: 0, hi: Infinity }, 1);
+        const writingA = store.update(keyA, () => record);
+        const writingB = store.update(keyB, () => record);
+        // Both stream files are written; A's index write is held, B's waits behind it.
+        for (let i = 0; i < 50 && !fs.files.has(transcriptCacheFileName(keyB)); i += 1) await Promise.resolve();
+        expect(fs.files.has(transcriptCacheFileName(keyB))).toBe(true);
+        for (let i = 0; i < 20; i += 1) await Promise.resolve();
+
+        discardTranscriptPageCacheWrites();
+        fs.files.clear();
+        release();
+        await Promise.all([writingA, writingB]);
+        const index = JSON.parse(fs.files.get('index.json') ?? '{}') as Record<string, unknown>;
+        expect(Object.keys(index)).not.toContain(transcriptCacheFileName(keyB));
     });
 });

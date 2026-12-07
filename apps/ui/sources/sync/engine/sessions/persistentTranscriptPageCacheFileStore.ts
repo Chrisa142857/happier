@@ -132,7 +132,12 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
         return ready;
     };
 
-    const touchIndex = (name: string, key: string) => serialize(INDEX_FILE, async () => {
+    // Index changes take the cache generation their write started in and re-check it once they
+    // hold the index: a logout that cleared the folder since must not get an index back.
+    const isCleared = (generation: number) => generation !== currentTranscriptPageCacheGeneration();
+
+    const touchIndex = (name: string, key: string, generation: number) => serialize(INDEX_FILE, async (): Promise<string[]> => {
+        if (isCleared(generation)) return [];
         const index = await readIndex();
         index[name] = [now(), key];
         const entries = Object.entries(index).sort((left, right) => right[1][0] - left[1][0]);
@@ -141,15 +146,17 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
         return dropped;
     });
 
-    const dropFromIndex = (name: string) => serialize(INDEX_FILE, async () => {
+    const dropFromIndex = (name: string, generation: number) => serialize(INDEX_FILE, async () => {
+        if (isCleared(generation)) return;
         const index = await readIndex();
         if (!(name in index)) return;
         delete index[name];
         await writeIndex(index);
     });
 
-    const evictOldest = async (keepName: string): Promise<number> => {
-        const dropped = await serialize(INDEX_FILE, async () => {
+    const evictOldest = async (keepName: string, generation: number): Promise<number> => {
+        const dropped = await serialize(INDEX_FILE, async (): Promise<string[]> => {
+            if (isCleared(generation)) return [];
             const index = await readIndex();
             const others = Object.entries(index)
                 .filter(([name]) => name !== keepName)
@@ -178,6 +185,7 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
             const name = transcriptCacheFileName(key);
             // `present` is whether the stream exists after the write; null when nothing was written.
             const write = () => serialize(name, async (): Promise<boolean | null> => {
+                if (isCleared(generation)) return null;
                 const current = parseStored(await fs.readText(name), key);
                 const next = update(current);
                 if (next === current) return null;
@@ -190,7 +198,7 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
                 present = await write();
             } catch (error) {
                 // Disk full: drop the least recently used half of the other streams, retry once.
-                if (!isOutOfSpaceError(error) || (await evictOldest(name)) === 0) throw error;
+                if (!isOutOfSpaceError(error) || (await evictOldest(name, generation)) === 0) throw error;
                 present = await write();
             }
             // After a logout the folder is gone with the rest; do not write the index back.
@@ -198,10 +206,10 @@ export function createFileTranscriptPageCacheStore(params: Readonly<{
             // The stream itself is written; an index write that fails (disk full) only delays its
             // eviction, and the next start deletes a file the index lost.
             if (!present) {
-                await dropFromIndex(name).catch(() => undefined);
+                await dropFromIndex(name, generation).catch(() => undefined);
                 return;
             }
-            const dropped = await touchIndex(name, key).catch((): string[] => []);
+            const dropped = await touchIndex(name, key, generation).catch((): string[] => []);
             for (const droppedName of dropped) {
                 await serialize(droppedName, () => fs.remove(droppedName)).catch(() => undefined);
             }
