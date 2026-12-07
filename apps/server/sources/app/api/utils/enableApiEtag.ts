@@ -37,44 +37,25 @@ export function enableApiEtag(app: FastifyInstance<any, any, any, any>, env: Nod
         if (!/(^|,)\s*(authorization|\*)\s*(,|$)/i.test(varyText)) {
             reply.header('vary', varyText ? `${varyText}, Authorization` : 'Authorization');
         }
+        // A body this large may be compressed per request, so its representation varies with
+        // Accept-Encoding. Saying so on every such 200 (compressed or not) and on its 304 keeps the
+        // two Vary headers identical, as RFC 9110 15.4.5 asks, whatever @fastify/compress decides.
+        const bodyBytes = typeof payload === 'string' ? Buffer.byteLength(payload) : payload.length;
+        if (bodyBytes >= COMPRESSION_THRESHOLD_BYTES) {
+            const current = String(reply.getHeader('vary') ?? '');
+            if (!/(^|,)\s*(accept-encoding|\*)\s*(,|$)/i.test(current)) {
+                reply.header('vary', current ? `${current}, accept-encoding` : 'accept-encoding');
+            }
+        }
 
         if (matchesIfNoneMatch(request.headers['if-none-match'], etag)) {
             reply.code(304);
             reply.removeHeader('content-length');
             reply.removeHeader('content-type');
-            // The 200 carries `Vary: accept-encoding` once its body passes the compression threshold;
-            // a 304 must repeat it (RFC 9110 15.4.5) though its empty body is never compressed.
-            const bodyBytes = typeof payload === 'string' ? Buffer.byteLength(payload) : payload.length;
-            if (bodyBytes >= COMPRESSION_THRESHOLD_BYTES && wouldCompress(request.headers, contentType)) {
-                const current = String(reply.getHeader('vary') ?? '');
-                if (!/(^|,)\s*accept-encoding\s*(,|$)/i.test(current)) {
-                    reply.header('vary', current ? `${current}, accept-encoding` : 'accept-encoding');
-                }
-            }
             // `null`, not '', so Fastify does not put `Content-Length: 0` back on the 304.
             return null;
         }
         return payload;
-    });
-}
-
-/**
- * Mirrors the checks @fastify/compress makes before it compresses (and adds `Vary: accept-encoding`
- * to) a 200, so the 304 does not advertise a broader Vary than the 200 it stands for.
- */
-export function wouldCompress(headers: Record<string, string | string[] | undefined>, contentType: string): boolean {
-    if (headers['x-no-compression'] !== undefined) return false;
-    const type = (contentType || 'application/json').split(';', 1)[0]!.trim().toLowerCase();
-    if (!/^(text\/|application\/(json|javascript|xml)$|application\/[\w.+-]+\+(json|xml)$)/.test(type)) return false;
-    const raw = headers['accept-encoding'];
-    if (raw === undefined) return false;
-    const accept = (Array.isArray(raw) ? raw.join(',') : raw).toLowerCase();
-    return accept.split(',').some((part) => {
-        const [token, ...params] = part.trim().split(';');
-        const name = token!.trim();
-        if (!['gzip', 'x-gzip', 'br', 'deflate', '*'].includes(name)) return false;
-        const q = params.map((p) => p.trim()).find((p) => p.startsWith('q='));
-        return q === undefined || Number(q.slice(2)) > 0;
     });
 }
 

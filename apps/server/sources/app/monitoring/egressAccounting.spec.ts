@@ -30,6 +30,7 @@ describe("egress accounting", () => {
         expect(classifySocketPacket('2["update",{"id":"x","body":{"t":"new-message","sid":"s"}}]')).toBe("update:new-message");
         expect(classifySocketPacket('2["ping"]')).toBe("ping");
         expect(classifySocketPacket("garbage")).toBe("other");
+        expect(classifySocketPacket('2["ephemeral",{"type":"<script> or a long client string"}]')).toBe("ephemeral");
     });
 });
 

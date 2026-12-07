@@ -48,6 +48,8 @@ function shutdownBucketPriority(name: string): number {
     if (name === "api:http") return 20;
     if (name === "api") return 30;
     if (name === "db") return 90;
+    // Flush buffered error reports, logs and traces after everything else has stopped.
+    if (name === "sentry") return 100;
     return 50;
 }
 

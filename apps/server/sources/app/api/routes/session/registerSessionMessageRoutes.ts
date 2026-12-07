@@ -275,7 +275,8 @@ export function registerSessionMessageRoutes(app: Fastify) {
                 // Rows with afterSeq < seq < beforeSeq (either bound optional) whose updatedAt is
                 // after this epoch-ms time, oldest seq first. Lets a client that keeps rows on the device find rows edited since it
                 // last looked, without downloading the rows that did not change.
-                changedAfter: z.coerce.number().int().min(0).max(8_640_000_000_000_000).optional(),
+                // Capped at 9999-12-31T23:59:59.999Z, the end of the MySQL DATETIME range (also a valid JS Date).
+                changedAfter: z.coerce.number().int().min(0).max(253_402_300_799_999).optional(),
             }).superRefine((value, ctx) => {
                 if (value.changedAfter !== undefined && (
                     value.projection !== undefined
@@ -438,11 +439,13 @@ export function registerSessionMessageRoutes(app: Fastify) {
                 select: SESSION_MESSAGE_LIST_SELECT,
             });
             const changedHasMore = changed.length > limit;
+            const changedPage = changedHasMore ? changed.slice(0, limit) : changed;
             return reply.send({
-                messages: (changedHasMore ? changed.slice(0, limit) : changed).map(serializeSessionMessageListRow),
+                messages: changedPage.map(serializeSessionMessageListRow),
                 hasMore: changedHasMore,
                 nextBeforeSeq: null,
-                nextAfterSeq: null,
+                // Rows come oldest seq first; the next page of edits starts after the last one.
+                nextAfterSeq: changedHasMore && changedPage.length > 0 ? changedPage[changedPage.length - 1]!.seq : null,
                 changedAfter,
             });
         }

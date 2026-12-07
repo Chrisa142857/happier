@@ -1,6 +1,6 @@
 import { Server } from "socket.io";
 import { RELEASED_CONNECTED_SERVICE_IDS, readConnectedServiceReaderSupport } from "@happier-dev/protocol";
-import { CURRENT_CONNECTED_SERVICE_READER_ROOM, getSessionUpdateTargets, getSocketRooms, narrowerSessionInterestRoom, RELEASED_CONNECTED_SERVICE_READER_ROOM, type SocketFanoutTarget } from "../api/socketRooms";
+import { accountSocketSessionInterestRoom, CURRENT_CONNECTED_SERVICE_READER_ROOM, getSessionUpdateTargets, getSocketRooms, narrowerSessionInterestRoom, RELEASED_CONNECTED_SERVICE_READER_ROOM, type SocketFanoutTarget } from "../api/socketRooms";
 import { projectConnectedServiceUpdateForReader } from "./projectConnectedServiceUpdateForReader";
 import { type HappierSocketData } from "../api/socket/socketData";
 import {
@@ -223,10 +223,15 @@ class EventRouter {
         }
 
         const { recipientFilter } = params;
+        const skipNarrowedSockets = params.eventName === "ephemeral" && isEgressSavingsEnabled();
         const filter: ResolvedRecipientFilter = recipientFilter.type === 'all-interested-in-session'
             ? {
                 type: 'session-rooms',
-                targets: getSessionUpdateTargets(params.userId, recipientFilter.sessionId, params.excludeLiveTranscriptDisabled ?? false),
+                targets: getSessionUpdateTargets(params.userId, recipientFilter.sessionId, params.excludeLiveTranscriptDisabled ?? false)
+                    // Every socket in the session-interest room is also in the narrowed room, which an
+                    // ephemeral excludes below, so that target would publish an empty broadcast.
+                    .filter((target) => !skipNarrowedSockets
+                        || !target.rooms.every((room) => room === accountSocketSessionInterestRoom(params.userId, recipientFilter.sessionId))),
             }
             : recipientFilter;
 
@@ -235,7 +240,7 @@ class EventRouter {
             const allEmitters = this.getEmittersForFilter(params.userId, filter);
             // CLI session processes open a narrowed account socket that only listens to `update`
             // (released 0.2.x and current CLIs alike), so `ephemeral` traffic to it is wasted egress.
-            const emitters = params.eventName === "ephemeral" && isEgressSavingsEnabled()
+            const emitters = skipNarrowedSockets
                 ? allEmitters.map((emitter) => emitter.except(narrowerSessionInterestRoom(params.userId)))
                 : allEmitters;
             if (params.eventName === "update") {

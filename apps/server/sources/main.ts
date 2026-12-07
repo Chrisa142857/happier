@@ -22,5 +22,6 @@ void run()
         process.exit(1);
     })
     .then(() => {
-        process.exit(0);
+        // No argument: a fatal handler may have set process.exitCode = 1 before shutting down.
+        process.exit();
     });
