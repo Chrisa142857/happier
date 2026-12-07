@@ -10,6 +10,7 @@ import {
     flushLiveTranscriptRows,
     LIVE_ROW_FLUSH_DELAY_MS,
     LIVE_ROW_FLUSH_MAX_DELAY_MS,
+    markTranscriptCacheEditChecksStale,
     mergeTranscriptPage,
     noteLiveTranscriptRow,
     readDescendingPageFromCache,
@@ -748,5 +749,211 @@ describe('persistent transcript page cache: review fixes', () => {
         const record = mergeTranscriptPage(null, [row(1), row(2, 'live', at(500)), row(3)], { lo: 0, hi: Infinity }, 1);
         const merged = mergeTranscriptPage(record, [row(3), row(2), row(1)], { lo: 0, hi: Infinity }, 2);
         expect(text(merged.rows.find((r) => r.seq === 2))).toBe('live');
+    });
+});
+
+
+/** A fake server whose rows carry a sidechain; `scope` and `sidechainId` filter as the real route does. */
+function scopedServer(initialRows: ApiMessage[]) {
+    let rows = initialRows.slice();
+    const requests: string[] = [];
+    const inScope = (r: ApiMessage, query: URLSearchParams) => {
+        const scope = query.get('scope') ?? 'main';
+        if (scope === 'all') return true;
+        if (scope === 'main') return !r.sidechainId;
+        return r.sidechainId === query.get('sidechainId');
+    };
+    const fetchNetwork = async (page: TranscriptPageRequest): Promise<ApiSessionMessagesResponse> => {
+        requests.push(page.requestPath);
+        const query = new URLSearchParams(page.requestPath.split('?')[1] ?? '');
+        const limit = Number(query.get('limit') ?? 150);
+        const afterSeq = query.get('afterSeq');
+        const beforeSeq = query.get('beforeSeq');
+        const changedAfter = query.get('changedAfter');
+        const scoped = rows.filter((r) => inScope(r, query));
+        if (changedAfter !== null) {
+            const changed = scoped
+                .filter((r) => (beforeSeq === null || r.seq < Number(beforeSeq))
+                    && (afterSeq === null || r.seq > Number(afterSeq))
+                    && (r.updatedAt ?? r.createdAt) > Number(changedAfter))
+                .sort((a, b) => a.seq - b.seq);
+            return { messages: changed.slice(0, limit), hasMore: changed.length > limit, nextBeforeSeq: null, nextAfterSeq: null, changedAfter: Number(changedAfter) };
+        }
+        const selected = afterSeq !== null
+            ? scoped.filter((r) => r.seq > Number(afterSeq)).sort((a, b) => a.seq - b.seq)
+            : scoped.filter((r) => beforeSeq === null || r.seq < Number(beforeSeq)).sort((a, b) => b.seq - a.seq);
+        const hasMore = selected.length > limit;
+        return { messages: selected.slice(0, limit), hasMore, nextBeforeSeq: null, nextAfterSeq: null };
+    };
+    return { fetchNetwork, requests, setRows: (next: ApiMessage[]) => { rows = next; }, rows: () => rows };
+}
+
+describe('persistent transcript page cache: second review round', () => {
+    beforeEach(() => resetChangedAfterSupportForTests());
+    afterEach(() => {
+        discardTranscriptPageCacheWrites();
+    });
+    const inSidechain = (seq: number, sidechainId: string, updatedAt = at(seq)): ApiMessage => ({ ...row(seq, `sc${seq}`, updatedAt), sidechainId });
+    const sidechainPage = (sidechainId: string, limit = 40): TranscriptPageRequest => ({
+        direction: 'initial',
+        requestPath: `${base}?scope=sidechain&limit=${limit}&sidechainId=${sidechainId}`,
+        scope: 'sidechain',
+        sidechainId,
+    });
+    const mainKey = 'scope|2:s1|main|';
+    const sidechainKey = (id: string) => `scope|2:s1|sidechain|${id}`;
+
+    it('treats a response without a boolean hasMore as proving no coverage', () => {
+        expect(coverageOfResponse(`${base}?scope=main`, { messages: [row(1)] } as unknown as ApiSessionMessagesResponse)).toBeNull();
+        expect(coverageOfResponse(`${base}?scope=main&afterSeq=3`, { messages: [], hasMore: 'no' } as unknown as ApiSessionMessagesResponse)).toBeNull();
+    });
+
+    it('drops a row that moved to a sidechain while the app was closed, checking edits across all streams', async () => {
+        const server = scopedServer(range(1, 100));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(50) });
+        expect(store.records.get(mainKey)!.rows.some((r) => r.id === 'id-60')).toBe(true);
+
+        server.setRows(server.rows().map((r) => (r.seq === 60 ? inSidechain(60, 'sc1', at(300)) : r)));
+        resetChangedAfterSupportForTests();
+        const start = server.requests.length;
+        const reopened = await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage(20) });
+        const editCheck = server.requests.slice(start).find((path) => path.includes('changedAfter='))!;
+        expect(new URLSearchParams(editCheck.split('?')[1]).get('scope')).toBe('all');
+        expect(reopened.messages.map((r) => r.seq)[0]).toBe(100);
+        expect(store.records.get(mainKey)!.rows.some((r) => r.id === 'id-60')).toBe(false);
+    });
+
+    it('adds a row that moved into a sidechain while the app was closed', async () => {
+        const rows = range(1, 100).map((r) => (r.seq % 2 === 0 ? inSidechain(r.seq, 'sc1') : r));
+        const server = scopedServer(rows);
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: sidechainPage('sc1', 40) });
+        const before = store.records.get(sidechainKey('sc1'))!;
+        expect(before.lo).toBe(22);
+        expect(before.rows.some((r) => r.id === 'id-51')).toBe(false);
+
+        server.setRows(server.rows().map((r) => (r.seq === 51 ? inSidechain(51, 'sc1', at(300)) : r)));
+        resetChangedAfterSupportForTests();
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: sidechainPage('sc1', 10) });
+        const after = store.records.get(sidechainKey('sc1'))!;
+        expect(after.rows.find((r) => r.id === 'id-51')?.sidechainId).toBe('sc1');
+        expect(after.rows.map((r) => r.seq)).toEqual([...after.rows.map((r) => r.seq)].sort((a, b) => a - b));
+    });
+
+    it('removes a live row from another sidechain stream seen in this run when it moves', async () => {
+        const rows = range(1, 60).map((r) => inSidechain(r.seq, 'sc1'));
+        const server = scopedServer(rows);
+        const store = memoryStore();
+        await fetchTranscriptPageWithCache({ sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: sidechainPage('sc1', 40) });
+        expect(store.records.get(sidechainKey('sc1'))!.rows.some((r) => r.id === 'id-50')).toBe(true);
+
+        await noteLiveTranscriptRow({ store, scopeKey: 'scope', sessionId: 's1', row: inSidechain(50, 'sc2', at(500)) });
+        await flushLiveTranscriptRows();
+        expect(store.records.get(sidechainKey('sc1'))!.rows.some((r) => r.id === 'id-50')).toBe(false);
+    });
+
+    it('answers older pages from the device only for streams checked since the last reconnect or resume', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        let count = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(count);
+
+        markTranscriptCacheEditChecksStale();
+        count = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(count + 1);
+
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        count = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(count);
+    });
+
+    it('reads a stream not opened in this run from the network, as a fork parent load does', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork } as const;
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        server.setRows(server.rows().map((r) => (r.seq === 220 ? row(220, 'edited-220', at(400)) : r)));
+        // A new run: the device copy is still there, nothing has checked it yet.
+        resetChangedAfterSupportForTests();
+        const count = server.requests.length;
+        const older = await fetchTranscriptPageWithCache({ ...common, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(count + 1);
+        expect((older.messages.find((r) => r.seq === 220)?.content as { c: string }).c).toBe('edited-220');
+    });
+
+    it('does not count a check that a reconnect interrupted', async () => {
+        const server = fakeServer(range(1, 300));
+        const store = memoryStore();
+        const common = { sessionId: 's1', store, scopeKey: 'scope' } as const;
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'older', page: olderPage(251) });
+        markTranscriptCacheEditChecksStale();
+        const reconnecting = async (page: TranscriptPageRequest) => {
+            const response = await server.fetchNetwork(page);
+            if (page.requestPath.includes('changedAfter=')) markTranscriptCacheEditChecksStale();
+            return response;
+        };
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: reconnecting, purpose: 'initial', page: initialPage() });
+        const count = server.requests.length;
+        await fetchTranscriptPageWithCache({ ...common, fetchNetwork: server.fetchNetwork, purpose: 'older', page: olderPage(251) });
+        expect(server.requests.length).toBe(count + 1);
+    });
+
+    it('falls back to the network when storage hangs, and does not wait for the write', async () => {
+        const server = fakeServer(range(1, 100));
+        const hung: TranscriptPageCacheStore = {
+            read: () => new Promise(() => undefined),
+            update: () => new Promise(() => undefined),
+        };
+        const events: Array<{ kind: string; reason?: string }> = [];
+        const startedAt = Date.now();
+        const page = await fetchTranscriptPageWithCache({
+            sessionId: 's1',
+            store: hung,
+            scopeKey: 'scope',
+            fetchNetwork: server.fetchNetwork,
+            purpose: 'initial',
+            page: initialPage(),
+            storageTimeoutMs: 20,
+            onCacheEvent: (event) => events.push(event),
+        });
+        expect(Date.now() - startedAt).toBeLessThan(1_000);
+        expect(page.messages[0]!.seq).toBe(100);
+        expect(events.filter((event) => event.kind === 'error' && event.reason === 'timeout')).toHaveLength(2);
+    });
+
+    it('takes the page from the network alone when waiting live rows cannot be written', async () => {
+        const server = fakeServer(range(1, 100));
+        const store = memoryStore();
+        await fetchTranscriptPageWithCache({ sessionId: 's1', store, scopeKey: 'scope', fetchNetwork: server.fetchNetwork, purpose: 'initial', page: initialPage() });
+        const reads = vi.fn(store.read);
+        const stuck: TranscriptPageCacheStore = { read: reads, update: () => new Promise(() => undefined) };
+        await noteLiveTranscriptRow({ store: stuck, scopeKey: 'scope', sessionId: 's1', row: row(101, 'live') });
+        const events: Array<{ kind: string; reason?: string }> = [];
+        const count = server.requests.length;
+        const page = await fetchTranscriptPageWithCache({
+            sessionId: 's1',
+            store: stuck,
+            scopeKey: 'scope',
+            fetchNetwork: server.fetchNetwork,
+            purpose: 'initial',
+            page: initialPage(),
+            storageTimeoutMs: 20,
+            onCacheEvent: (event) => events.push(event),
+        });
+        expect(page.messages[0]!.seq).toBe(100);
+        expect(server.requests.length).toBe(count + 1);
+        expect(reads).not.toHaveBeenCalled();
+        expect(events).toEqual([{ kind: 'error', purpose: 'initial', reason: 'timeout' }]);
     });
 });

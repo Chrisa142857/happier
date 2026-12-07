@@ -7,6 +7,7 @@ import { clearBrowserRecords, listBrowserRecords } from '@/sync/domains/state/br
 
 import {
     buildTranscriptStreamCacheKey,
+    discardTranscriptPageCacheWrites,
     forgetSessionTranscriptRows,
     mergeTranscriptPage,
 } from './persistentTranscriptPageCache';
@@ -96,5 +97,21 @@ describe('browser (IndexedDB) transcript cache store', () => {
         await store.update(key('a'), () => null);
         const index = (await listBrowserRecords('transcript-page-cache:v1-index')).get('transcript-page-cache:v1-index')!;
         expect(Object.keys(JSON.parse(index))).toEqual([key('b')]);
+    });
+
+    it('writes no index after a logout that happens once the index transaction has started', async () => {
+        const store = resolveTranscriptPageCacheStore()!;
+        const realGet = IDBObjectStore.prototype.get;
+        const spy = vi.spyOn(IDBObjectStore.prototype, 'get').mockImplementation(function (this: IDBObjectStore, query: IDBValidKey | IDBKeyRange) {
+            if (query === 'transcript-page-cache:v1-index') discardTranscriptPageCacheWrites();
+            return realGet.call(this, query);
+        });
+        try {
+            await store.update(key('a'), () => record());
+        } finally {
+            spy.mockRestore();
+        }
+        const index = await listBrowserRecords('transcript-page-cache:v1-index');
+        expect(index.size).toBe(0);
     });
 });

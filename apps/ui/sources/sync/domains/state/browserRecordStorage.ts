@@ -57,14 +57,23 @@ export async function readBrowserRecord(key: string): Promise<string | undefined
     });
 }
 
+export type BrowserRecordWriteOptions = Readonly<{
+    /**
+     * 'strict' (default) commits to disk before the write resolves. 'relaxed' may lose the last
+     * writes on a crash or power loss; only for data that can be fetched again, like caches.
+     */
+    durability?: 'strict' | 'relaxed';
+}>;
+
 /** The synchronous callback runs within one transaction, including concurrent tabs. */
 export async function updateBrowserRecord<T>(
     key: string,
     update: (current: string | undefined) => { value: string | undefined; result: T },
+    options?: BrowserRecordWriteOptions,
 ): Promise<T> {
     const database = await openDatabase();
     return new Promise<T>((resolve, reject) => {
-        const transaction = database.transaction(STORE, 'readwrite', { durability: 'strict' });
+        const transaction = database.transaction(STORE, 'readwrite', { durability: options?.durability ?? 'strict' });
         const store = transaction.objectStore(STORE);
         const request = store.get(key);
         let result: T;
@@ -94,8 +103,8 @@ export function writeBrowserRecord(key: string, value: string): Promise<void> {
     return updateBrowserRecord(key, () => ({ value, result: undefined }));
 }
 
-export function deleteBrowserRecord(key: string): Promise<void> {
-    return updateBrowserRecord(key, () => ({ value: undefined, result: undefined }));
+export function deleteBrowserRecord(key: string, options?: BrowserRecordWriteOptions): Promise<void> {
+    return updateBrowserRecord(key, () => ({ value: undefined, result: undefined }), options);
 }
 
 export async function clearBrowserRecords(): Promise<void> {

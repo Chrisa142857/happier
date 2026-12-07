@@ -371,7 +371,7 @@ import { stableJsonStringify } from '@/utils/json/stableJsonStringify';
 import { normalizeDirectTranscriptMessages } from '@/sync/runtime/directSessions/normalizeDirectTranscriptMessages';
 import { readStoredSessionRawRecord } from '@/sync/runtime/readStoredSessionContent';
 import { resolvePreferredServerIdForSessionId } from '@/sync/runtime/orchestration/serverScopedRpc/resolvePreferredServerIdForSessionId';
-import { flushLiveTranscriptRows } from '@/sync/engine/sessions/persistentTranscriptPageCache';
+import { flushLiveTranscriptRows, markTranscriptCacheEditChecksStale } from '@/sync/engine/sessions/persistentTranscriptPageCache';
 import { resolveServerIdForSessionIdFromLocalCache } from '@/sync/runtime/orchestration/serverScopedRpc/resolveServerIdForSessionIdFromLocalCache';
 import { emitSessionMetadataUpdateWithServerScope } from '@/sync/runtime/orchestration/serverScopedRpc/emitSessionMetadataUpdateWithServerScope';
 import { fetchSessionByIdWithServerScope, throwForFailedSessionHydration } from '@/sync/runtime/orchestration/serverScopedRpc/fetchSessionByIdWithServerScope';
@@ -1393,6 +1393,8 @@ class Sync {
                   this.resumeNativeCryptoWorkerDispatchAfterForeground('Sync.nativeCryptoWorkerQueue.active.appState');
                   setServerReachabilityNetworkAllowed(true);
                   log.log('📱 App became active');
+                  // Live rows may have been missed while in the background.
+                  markTranscriptCacheEditChecksStale();
                   this.pauseController.resume();
                   fireAndForget(invalidateAllServerReachabilitySupervisors(), { tag: 'Sync.invalidateAllServerReachabilitySupervisors' });
                   this.resumeAfterForegroundTransition('Sync.resumeSync.app-foreground');
@@ -7839,6 +7841,8 @@ class Sync {
 
           // Subscribe to connection state changes
           apiSocket.onReconnected(() => {
+              // Live rows sent while the socket was down were missed.
+              markTranscriptCacheEditChecksStale();
               fireAndForget(this.resumeSync('socket-reconnect'), { tag: 'Sync.resumeSync.socket-reconnect' });
           });
       }
