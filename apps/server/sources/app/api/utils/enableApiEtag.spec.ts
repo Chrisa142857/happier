@@ -3,7 +3,7 @@ import { brotliDecompressSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 
 import { enableApiCompression } from './enableApiCompression';
-import { enableApiEtag, matchesIfNoneMatch, wouldCompress } from './enableApiEtag';
+import { enableApiEtag, matchesIfNoneMatch } from './enableApiEtag';
 
 const big = { sessions: Array.from({ length: 40 }, (_, i) => ({ id: `s${i}`, metadata: 'x'.repeat(200) })) };
 
@@ -18,6 +18,7 @@ async function withApp(run: (app: FastifyInstance, state: { value: unknown }) =>
         app.post('/v2/sessions', () => big);
         app.get('/v1/missing', (_req, reply) => { reply.code(404); return { error: 'nope' }; });
         app.get('/not-api', () => big);
+        app.get('/v1/blob', (_req, reply) => { reply.type('application/octet-stream'); return Buffer.alloc(4096, 7); });
         await run(app, state);
     } finally {
         await app.close();
@@ -74,18 +75,29 @@ describe('API conditional GET', () => {
         });
     });
 
-    it('keeps the Vary of an uncompressed 200 on its 304', async () => {
+    it('gives the 304 the Vary of its 200 whatever the Accept-Encoding', async () => {
         await withApp(async (app) => {
-            for (const encoding of [undefined, 'identity', 'gzip;q=0']) {
+            for (const encoding of [undefined, 'identity', 'gzip;q=0', 'deflate', 'gzip, br']) {
                 const headers: Record<string, string> = { authorization: 'Bearer a' };
                 if (encoding) headers['accept-encoding'] = encoding;
                 const first = await app.inject({ url: '/v2/sessions', headers });
-                expect(first.headers['content-encoding']).toBeUndefined();
                 const second = await app.inject({ url: '/v2/sessions', headers: { ...headers, 'if-none-match': String(first.headers.etag) } });
                 expect(second.statusCode).toBe(304);
                 const varyOf = (value: unknown) => String(value ?? '').toLowerCase().split(',').map((v) => v.trim()).sort();
                 expect(varyOf(second.headers.vary)).toEqual(varyOf(first.headers.vary));
             }
+        });
+    });
+
+    it('gives a 304 the Vary of its 200 for a binary body too', async () => {
+        await withApp(async (app) => {
+            const headers = { authorization: 'Bearer a', 'accept-encoding': 'gzip' };
+            const first = await app.inject({ url: '/v1/blob', headers });
+            const second = await app.inject({ url: '/v1/blob', headers: { ...headers, 'if-none-match': String(first.headers.etag) } });
+            expect(second.statusCode).toBe(304);
+            const varyOf = (value: unknown) => String(value ?? '').toLowerCase().split(',').map((v) => v.trim()).sort();
+            expect(varyOf(second.headers.vary)).toEqual(varyOf(first.headers.vary));
+            expect(varyOf(first.headers.vary)).toContain('accept-encoding');
         });
     });
 
@@ -114,12 +126,4 @@ describe('API conditional GET', () => {
         expect(matchesIfNoneMatch(undefined, 'W/"b"')).toBe(false);
     });
 
-    it('predicts when @fastify/compress would compress', () => {
-        expect(wouldCompress({ 'accept-encoding': 'gzip, br' }, 'application/json; charset=utf-8')).toBe(true);
-        expect(wouldCompress({ 'accept-encoding': 'br;q=0, gzip;q=0' }, 'application/json')).toBe(false);
-        expect(wouldCompress({}, 'application/json')).toBe(false);
-        expect(wouldCompress({ 'accept-encoding': 'gzip', 'x-no-compression': '1' }, 'application/json')).toBe(false);
-        expect(wouldCompress({ 'accept-encoding': 'gzip' }, 'image/png')).toBe(false);
-        expect(wouldCompress({ 'accept-encoding': '*' }, 'text/plain')).toBe(true);
-    });
 });

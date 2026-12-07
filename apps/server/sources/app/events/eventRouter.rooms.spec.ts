@@ -91,7 +91,7 @@ describe("eventRouter (rooms)", () => {
         expect(emit).toHaveBeenCalledTimes(2);
     });
 
-    it("keeps both session audiences for transcript streams and excludes passive sockets from each", () => {
+    it("sends transcript streams to the session and account audience only, without passive or narrowed sockets", () => {
         const ioTo = vi.fn();
         const emit = vi.fn();
         const except = vi.fn((): any => ({ emit, except }));
@@ -106,11 +106,11 @@ describe("eventRouter (rooms)", () => {
 
         expect(ioTo).toHaveBeenCalledWith(["session:s1:u1", "user-scoped:u1"]);
         expect(except).toHaveBeenCalledWith(["narrow-session-interest:u1", "live-transcript-disabled:u1"]);
-        expect(ioTo).toHaveBeenCalledWith(["account-socket-session-interest:s1:u1"]);
-        expect(except).toHaveBeenCalledWith("live-transcript-disabled:u1");
-        // CLI narrowed account sockets never listen to ephemerals, so egress savings drop them.
+        // CLI narrowed account sockets never listen to ephemerals, so egress savings drop them. Every
+        // socket of the session-interest room is narrowed, so that room is not published to at all.
         expect(except).toHaveBeenCalledWith("narrow-session-interest:u1");
-        expect(emit).toHaveBeenCalledTimes(2);
+        expect(ioTo).not.toHaveBeenCalledWith(["account-socket-session-interest:s1:u1"]);
+        expect(emit).toHaveBeenCalledTimes(1);
     });
 
     it("keeps ephemerals for narrowed CLI sockets when egress savings are off", () => {

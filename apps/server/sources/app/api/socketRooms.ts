@@ -26,7 +26,7 @@ export function narrowerSessionInterestRoom(userId: string): string {
     return `narrow-session-interest:${userId}`;
 }
 
-function accountSocketSessionInterestRoom(userId: string, sessionId: string): string {
+export function accountSocketSessionInterestRoom(userId: string, sessionId: string): string {
     return `account-socket-session-interest:${sessionId}:${userId}`;
 }
 

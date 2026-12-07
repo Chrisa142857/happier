@@ -4,7 +4,8 @@ import { runLightServerMain } from '@/flavors/light/main';
 // open handles keep the process alive after a graceful SIGTERM shutdown.
 void runLightServerMain().then(
     () => {
-        process.exit(0);
+        // No argument: a fatal handler may have set process.exitCode = 1 before shutting down.
+        process.exit();
     },
     (error) => {
         console.error(error);

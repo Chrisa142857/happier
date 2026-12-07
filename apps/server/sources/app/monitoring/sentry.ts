@@ -236,3 +236,14 @@ export function captureFastifyExceptionForSentry(error: unknown, request: {
         Sentry.captureException(safeError);
     });
 }
+
+/** Send buffered events, logs and traces before the process exits. No-op when Sentry is off. */
+export async function flushServerSentry(timeoutMs: number): Promise<void> {
+    const Sentry = getActiveSentry();
+    if (!Sentry) return;
+    try {
+        await Sentry.close(timeoutMs);
+    } catch {
+        // Best effort: shutdown must not fail because a report could not be sent.
+    }
+}

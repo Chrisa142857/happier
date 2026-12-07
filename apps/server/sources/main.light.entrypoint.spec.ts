@@ -23,7 +23,7 @@ it('starts the light server when the executable entrypoint is evaluated, then ex
 
     await vi.waitFor(() => {
       expect(mocks.startServer).toHaveBeenCalledWith('light');
-      expect(exitSpy).toHaveBeenCalledWith(0);
+      expect(exitSpy).toHaveBeenCalledWith();
     });
   } finally {
     exitSpy.mockRestore();

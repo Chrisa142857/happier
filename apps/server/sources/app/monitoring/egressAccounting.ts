@@ -39,6 +39,10 @@ function add(map: Map<string, Counter>, key: string, bytes: number): void {
         existing.count += 1;
         return;
     }
+    if (map.size >= MAX_KEYS_PER_MAP && key !== "(other)") {
+        add(map, "(other)", bytes);
+        return;
+    }
     map.set(key, { bytes, count: 1 });
 }
 
@@ -59,10 +63,16 @@ export function classifyUserAgent(userAgent: string | undefined): string {
 export function classifySocketPacket(data: string): string {
     const head = data.slice(0, 400);
     const eventMatch = /^\d+(?:[^[]*)\["([^"]+)"/.exec(head);
-    const eventName = eventMatch ? eventMatch[1] : "other";
+    const eventName = eventMatch && SAFE_KEY_PART.test(eventMatch[1]!) ? eventMatch[1]! : "other";
     const typeMatch = /"t":"([^"]+)"/.exec(head) ?? /"type":"([^"]+)"/.exec(head);
-    return typeMatch ? `${eventName}:${typeMatch[1]}` : eventName;
+    // The head can hold text a client sent that the server relays, so only identifier-like names
+    // become report keys.
+    return typeMatch && SAFE_KEY_PART.test(typeMatch[1]!) ? `${eventName}:${typeMatch[1]}` : eventName;
 }
+
+const SAFE_KEY_PART = /^[A-Za-z][A-Za-z0-9_.:-]{0,47}$/;
+/** Distinct keys kept per report interval; later new keys are counted under `(other)`. */
+const MAX_KEYS_PER_MAP = 200;
 
 function packetDataBytes(data: unknown): number {
     if (typeof data === "string") return Buffer.byteLength(data);

@@ -72,6 +72,7 @@ describe("sessionRoutes v1 messages changedAfter", () => {
         );
         expect((res as any).messages.map((m: any) => m.id)).toEqual(["m1", "m2"]);
         expect((res as any).hasMore).toBe(true);
+        expect((res as any).nextAfterSeq).toBe(2);
     });
 
     it("bounds the edit lookup by both afterSeq and beforeSeq", async () => {
@@ -100,11 +101,11 @@ describe("sessionRoutes v1 messages changedAfter", () => {
         expect(sessionMessageFindMany).not.toHaveBeenCalled();
     });
 
-    it("rejects a changedAfter past the largest valid Date at the schema", async () => {
+    it("rejects a changedAfter past the year 9999 at the schema", async () => {
         const route = await createSessionRouteTestBuilder("GET", "/v1/sessions/:sessionId/messages");
         const querystring = (route.app.routes.get("GET /v1/sessions/:sessionId/messages") as any).opts.schema.querystring;
-        expect(querystring.safeParse({ changedAfter: "8640000000000000" }).success).toBe(true);
-        expect(querystring.safeParse({ changedAfter: "8640000000000001" }).success).toBe(false);
+        expect(querystring.safeParse({ changedAfter: "253402300799999" }).success).toBe(true);
+        expect(querystring.safeParse({ changedAfter: "253402300800000" }).success).toBe(false);
         expect(querystring.safeParse({ changedAfter: "1e300" }).success).toBe(false);
     });
 
