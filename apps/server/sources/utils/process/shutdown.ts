@@ -48,6 +48,8 @@ function shutdownBucketPriority(name: string): number {
     if (name === "api:http") return 20;
     if (name === "api") return 30;
     if (name === "db") return 90;
+    // Flush buffered error reports, logs and traces after everything else has stopped.
+    if (name === "sentry") return 100;
     return 50;
 }
 
@@ -119,7 +121,8 @@ async function runShutdownHandlers(trigger: string): Promise<void> {
             { module: "shutdown", level: "error", deadlineMs, trigger },
             "Shutdown deadline exceeded; forcing process exit",
         );
-        process.exit(0);
+        // Keep the exit code a fatal error set (1); a plain shutdown has none and exits 0.
+        process.exit();
     }, deadlineMs);
     deadlineTimer.unref?.();
 

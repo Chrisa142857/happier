@@ -125,7 +125,10 @@ it('only delivers matching session updates to runners that declare session inter
         const transcript = (sessionId: string) => Array.from({ length: 4 }, () => [
             `message:${sessionId}`, `delta:${sessionId}`,
         ]).flat();
-        expect(active.account.events).toEqual(transcript(active.sessionId));
+        // With egress savings on (the default) a CLI account socket that declared a session interest gets
+        // durable updates only, never in-memory transcript ephemerals.
+        const narrowedTranscript = (sessionId: string) => Array.from({ length: 4 }, () => `message:${sessionId}`);
+        expect(active.account.events).toEqual(narrowedTranscript(active.sessionId));
         expect(active.session.events).toEqual(transcript(active.sessionId));
         expect(ui.events).toEqual(transcript(active.sessionId));
         expect(legacy.events).toEqual(transcript(active.sessionId));
@@ -150,38 +153,41 @@ it('only delivers matching session updates to runners that declare session inter
         });
         await burst(reconnected.sessionId);
         const ownSessionEvents = [`pending:${reconnected.sessionId}`, ...transcript(reconnected.sessionId)];
-        expect(reconnected.account.events).toEqual(['settings', ...ownSessionEvents]);
+        const ownNarrowedEvents = [`pending:${reconnected.sessionId}`, ...narrowedTranscript(reconnected.sessionId)];
+        expect(reconnected.account.events).toEqual(['settings', ...ownNarrowedEvents]);
         expect(reconnected.session.events).toEqual(ownSessionEvents);
-        expect(active.account.events).toEqual([...transcript(active.sessionId), 'settings']);
+        expect(active.account.events).toEqual([...narrowedTranscript(active.sessionId), 'settings']);
 
         eventRouter.clearIo();
         await burst(active.sessionId);
-        expect(active.account.events).toEqual([...transcript(active.sessionId), 'settings', ...transcript(active.sessionId)]);
-        expect(reconnected.account.events).toEqual(['settings', ...ownSessionEvents]);
+        expect(active.account.events).toEqual([...narrowedTranscript(active.sessionId), 'settings', ...narrowedTranscript(active.sessionId)]);
+        expect(reconnected.account.events).toEqual(['settings', ...ownNarrowedEvents]);
         expect(ui.events.slice(-8)).toEqual(transcript(active.sessionId));
     } finally {
         await close();
     }
 });
 
-it('excludes opted-out sockets from live transcripts while delivering durable session updates and activity', async () => {
+it('excludes opted-out sockets from live transcripts while delivering durable session updates, and activity to passive sockets', async () => {
     const { userId, makeSocket, close } = await startSocketHarness();
     try {
         const sessionId = randomUUID();
         const cache = makeSocket({ clientType: 'user-scoped', clientPurpose: 'concurrent-server-cache', liveTranscriptDisabled: true });
         const rpc = makeSocket({ clientType: 'user-scoped', clientPurpose: 'scoped-rpc', liveTranscriptDisabled: true });
         const narrowed = makeSocket({ clientType: 'user-scoped', sessionUpdateInterest: sessionId, liveTranscriptDisabled: true });
-        const optsOut = [cache, rpc, narrowed];
+        const passive = [cache, rpc];
         const legacy = makeSocket({ clientType: 'user-scoped' });
         const main = makeSocket({ clientType: 'user-scoped', clientPurpose: 'sync' });
         const malformed = makeSocket({ clientType: 'user-scoped', liveTranscriptDisabled: 'true' });
         const receivesTranscript = [legacy, main, malformed];
-        const accountSockets = [...optsOut, ...receivesTranscript];
+        const accountSockets = [...passive, narrowed, ...receivesTranscript];
         const machineId = randomUUID();
         await db.machine.create({ data: { id: machineId, accountId: userId, metadata: '{}' } });
         const machine = makeSocket({ clientType: 'machine-scoped', machineId });
         await Promise.all([...accountSockets, machine].map(({ socket }) => open(socket)));
         const sessionUpdates = [`message:${sessionId}`, `activity:${sessionId}`];
+        // A narrowed CLI account socket gets no ephemerals at all while egress savings are on.
+        const narrowedUpdates = [`message:${sessionId}`];
         const transcript = [`direct:${sessionId}`, `message:${sessionId}`, `segment:${sessionId}`, `delta:${sessionId}`, `activity:${sessionId}`];
         let phase = 0;
         const burst = async () => {
@@ -224,18 +230,21 @@ it('excludes opted-out sockets from live transcripts while delivering durable se
             await Promise.all(barriers);
         };
         await burst();
-        for (const { events } of optsOut) expect(events.splice(0)).toEqual(sessionUpdates);
+        for (const { events } of passive) expect(events.splice(0)).toEqual(sessionUpdates);
+        expect(narrowed.events.splice(0)).toEqual(narrowedUpdates);
         for (const { events } of receivesTranscript) expect(events.splice(0)).toEqual(transcript);
 
         cache.socket.disconnect();
         await open(cache.socket);
         await burst();
-        for (const { events } of optsOut) expect(events.splice(0)).toEqual(sessionUpdates);
+        for (const { events } of passive) expect(events.splice(0)).toEqual(sessionUpdates);
+        expect(narrowed.events.splice(0)).toEqual(narrowedUpdates);
         for (const { events } of receivesTranscript) expect(events.splice(0)).toEqual(transcript);
 
         eventRouter.clearIo();
         await burst();
-        for (const { events } of optsOut) expect(events).toEqual(sessionUpdates);
+        for (const { events } of passive) expect(events).toEqual(sessionUpdates);
+        expect(narrowed.events).toEqual(narrowedUpdates);
         for (const { events } of receivesTranscript) expect(events).toEqual(transcript);
     } finally {
         await close();

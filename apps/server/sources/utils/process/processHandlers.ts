@@ -1,6 +1,6 @@
 import { log } from '@/utils/logging/log';
 import { initiateShutdown } from './shutdown';
-import * as Sentry from '@sentry/node';
+import { getActiveSentry } from '@/app/monitoring/sentryModule';
 
 export function registerProcessHandlers(): void {
     if ((globalThis as any).__HAPPY_PROCESS_HANDLERS_INSTALLED) {
@@ -80,7 +80,8 @@ async function handleFatal(type: 'uncaughtException' | 'unhandledRejection', rea
     );
 
     try {
-        if (Sentry.getClient()) {
+        const Sentry = getActiveSentry();
+        if (Sentry) {
             const err = reason instanceof Error ? reason : new Error(String(reason));
             Sentry.captureException(err);
             await Sentry.flush(2_000);

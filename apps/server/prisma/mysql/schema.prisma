@@ -752,6 +752,8 @@ model SessionMessage {
     @@index([sessionId, sidechainId, seq])
     @@index([sessionId, messageRole, seq])
     @@index([sessionId, sidechainId, messageRole, seq])
+    /// Reopen catch-up (`changedAfter`) asks for a session's rows edited since a time.
+    @@index([sessionId, updatedAt])
 }
 
 enum SessionPendingMessageStatus {

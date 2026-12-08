@@ -52,7 +52,7 @@ import { getRedisClient } from '@/storage/redis/redis';
 import { eventRouter } from '@/app/events/eventRouter';
 import { shouldConsumePresenceFromRedis, shouldEnableLocalPresenceDbFlush } from '@/app/presence/presenceMode';
 import { startPresenceRedisWorker } from '@/app/presence/presenceRedisQueue';
-import { initializeServerSentry } from '@/app/monitoring/sentry';
+import { flushServerSentry, initializeServerSentry } from '@/app/monitoring/sentry';
 import { inferAndApplyTailscaleServePublicServerUrl } from '@/app/integrations/tailscale/tailscaleServePublicUrlInference';
 import { startRetentionWorker } from '@/app/retention/runtime/startRetentionWorker';
 import { startInstanceHeartbeat } from '@/app/monitoring/instanceHeartbeat';
@@ -127,7 +127,7 @@ async function warnIfSqliteDatabaseFilesExceedThreshold(env: NodeJS.ProcessEnv):
 export async function startServer(flavor: ServerFlavor): Promise<void> {
     process.env.HAPPY_SERVER_FLAVOR = flavor;
     process.env.HAPPIER_SERVER_FLAVOR = flavor;
-    initializeServerSentry(process.env);
+    await initializeServerSentry(process.env);
     const role = getServerRoleFromEnv(process.env);
     const shouldEnableRedisAdapter = shouldEnableRedisAdapterFromEnv(process.env, flavor);
     const dbProvider = getDbProviderFromEnv(process.env, flavor === 'light' ? 'sqlite' : 'postgres');
@@ -269,6 +269,9 @@ export async function startServer(flavor: ServerFlavor): Promise<void> {
             await db.$disconnect();
         });
     }
+    onShutdown('sentry', async () => {
+        await flushServerSentry(2_000);
+    });
     onShutdown('keepAlive:activity-cache', async () => {
         await activityCache.shutdown();
     });

@@ -150,4 +150,21 @@ fi
 if [ -n "$server_binary" ]; then
   exec "$server_binary"
 fi
-exec yarn --cwd apps/server "$start_script"
+start_via_yarn=0
+case "$(printf "%s" "${HAPPIER_SERVER_START_VIA_YARN:-0}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" in
+  1|true|yes|on) start_via_yarn=1 ;;
+esac
+if [ "$start_via_yarn" = "1" ]; then
+  exec yarn --cwd apps/server "$start_script"
+fi
+
+# Start node directly with the tsx loader. `yarn start` keeps a yarn process and
+# the tsx CLI process alive next to the server, which costs about 150 MB of RAM.
+entrypoint="./sources/main.ts"
+if [ "$start_script" = "start:light" ]; then
+  entrypoint="./sources/main.light.ts"
+fi
+if [ -d apps/server ]; then
+  cd apps/server
+fi
+exec node --import tsx "$entrypoint"

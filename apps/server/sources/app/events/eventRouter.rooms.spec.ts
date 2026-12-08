@@ -58,7 +58,8 @@ describe("eventRouter (rooms)", () => {
     it("routes all-user-authenticated-connections to user room", () => {
         const ioTo = vi.fn();
         const emit = vi.fn();
-        ioTo.mockReturnValue({ emit });
+        const except = vi.fn((): any => ({ emit, except }));
+        ioTo.mockReturnValue({ emit, except });
         eventRouter.setIo({ to: ioTo } as any);
 
         eventRouter.emitEphemeral({
@@ -90,10 +91,10 @@ describe("eventRouter (rooms)", () => {
         expect(emit).toHaveBeenCalledTimes(2);
     });
 
-    it("keeps both session audiences for transcript streams and excludes passive sockets from each", () => {
+    it("sends transcript streams to the session and account audience only, without passive or narrowed sockets", () => {
         const ioTo = vi.fn();
         const emit = vi.fn();
-        const except = vi.fn(() => ({ emit }));
+        const except = vi.fn((): any => ({ emit, except }));
         ioTo.mockReturnValue({ emit, except });
         eventRouter.setIo({ to: ioTo } as any);
 
@@ -105,12 +106,50 @@ describe("eventRouter (rooms)", () => {
 
         expect(ioTo).toHaveBeenCalledWith(["session:s1:u1", "user-scoped:u1"]);
         expect(except).toHaveBeenCalledWith(["narrow-session-interest:u1", "live-transcript-disabled:u1"]);
-        expect(ioTo).toHaveBeenCalledWith(["account-socket-session-interest:s1:u1"]);
-        expect(except).toHaveBeenCalledWith("live-transcript-disabled:u1");
-        expect(emit).toHaveBeenCalledTimes(2);
+        // CLI narrowed account sockets never listen to ephemerals, so egress savings drop them. Every
+        // socket of the session-interest room is narrowed, so that room is not published to at all.
+        expect(except).toHaveBeenCalledWith("narrow-session-interest:u1");
+        expect(ioTo).not.toHaveBeenCalledWith(["account-socket-session-interest:s1:u1"]);
+        expect(emit).toHaveBeenCalledTimes(1);
     });
 
-    it("preserves matching runner delivery and excludes passive sockets from in-memory transcript streams", () => {
+    it("keeps ephemerals for narrowed CLI sockets when egress savings are off", () => {
+        const envSnapshot = snapshotEnv();
+        applyEnvValues({ HAPPIER_EGRESS_SAVINGS: "0" });
+        try {
+            const ioTo = vi.fn();
+            const emit = vi.fn();
+            const except = vi.fn(() => ({ emit, except }));
+            ioTo.mockReturnValue({ emit, except });
+            eventRouter.setIo({ to: ioTo } as any);
+
+            eventRouter.emitEphemeral({
+                userId: "u1",
+                payload: { type: "transcript-stream-segment-delta", sessionId: "s1" } as any,
+                recipientFilter: { type: "all-interested-in-session", sessionId: "s1" },
+            });
+
+            expect(except).not.toHaveBeenCalledWith("narrow-session-interest:u1");
+            expect(emit).toHaveBeenCalledTimes(2);
+        } finally {
+            restoreEnv(envSnapshot);
+        }
+    });
+
+    it("still sends updates to narrowed CLI sockets", () => {
+        const narrow = { emit: vi.fn(), data: {} };
+        eventRouter.addConnection("u9", { connectionType: "user-scoped", socket: narrow as any, userId: "u9", sessionUpdateInterest: "s1" });
+
+        eventRouter.emitUpdate({
+            userId: "u9",
+            payload: { id: "x", seq: 1, body: { t: "new-message", sid: "s1" }, createdAt: 0 } as any,
+            recipientFilter: { type: "all-interested-in-session", sessionId: "s1" },
+        });
+
+        expect(narrow.emit).toHaveBeenCalledWith("update", expect.anything());
+    });
+
+    it("sends in-memory transcript streams to legacy and session sockets, not to narrowed CLI account sockets or passive sockets", () => {
         const legacy = { emit: vi.fn() };
         const narrow = { emit: vi.fn() };
         const declared = { emit: vi.fn() };
@@ -128,7 +167,7 @@ describe("eventRouter (rooms)", () => {
 
         expect(legacy.emit).toHaveBeenCalledWith("ephemeral", expect.anything());
         expect(sessionScoped.emit).toHaveBeenCalledWith("ephemeral", expect.anything());
-        expect(narrow.emit).toHaveBeenCalledWith("ephemeral", expect.anything());
+        expect(narrow.emit).not.toHaveBeenCalled();
         expect(declared.emit).not.toHaveBeenCalled();
     });
 
@@ -252,7 +291,8 @@ describe("eventRouter (rooms)", () => {
         vi.spyOn(Math, "random").mockReturnValue(0.99);
         const ioTo = vi.fn();
         const emit = vi.fn();
-        ioTo.mockReturnValue({ emit, except: () => ({ emit }) });
+        const except = (): any => ({ emit, except });
+        ioTo.mockReturnValue({ emit, except });
         eventRouter.setIo({ to: ioTo } as any);
 
         eventRouter.emitEphemeral({

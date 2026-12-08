@@ -117,7 +117,8 @@ describe("shutdown", () => {
         expect(exitSpy).not.toHaveBeenCalled();
 
         await vi.advanceTimersByTimeAsync(1);
-        expect(exitSpy).toHaveBeenCalledWith(0);
+        // No argument, so a fatal error's exitCode 1 survives the forced exit.
+        expect(exitSpy).toHaveBeenCalledWith();
     });
 
     it("clears the shutdown deadline when handlers finish before it fires", async () => {
