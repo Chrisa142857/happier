@@ -123,7 +123,7 @@ function hasExpectedMagicBytes(bytes: Uint8Array, mediaType: PetAssetMediaTypeV1
 }
 
 export async function inspectPetAtlasWithSharp(bytes: Uint8Array): Promise<PetAtlasInspection> {
-    const sharp = loadSharp();
+    const sharp = await loadSharp();
     const image = sharp(Buffer.from(bytes), { failOn: "error" });
     const metadata = await image.metadata();
     const raw = await image

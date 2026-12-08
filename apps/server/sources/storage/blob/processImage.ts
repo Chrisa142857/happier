@@ -2,7 +2,7 @@ import { loadSharp } from "./sharpRuntime";
 import { thumbhash } from "./thumbhash";
 
 export async function processImage(src: Buffer) {
-    const sharp = loadSharp();
+    const sharp = await loadSharp();
 
     // Read image
     let meta = await sharp(src).metadata();

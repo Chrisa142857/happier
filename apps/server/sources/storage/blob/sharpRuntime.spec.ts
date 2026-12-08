@@ -92,13 +92,13 @@ describe("sharpRuntime", () => {
         if (role === "server") {
             program = [
                 `import { loadSharp } from ${JSON.stringify(sharpRuntimePath)};`,
-                "const sharp = loadSharp();",
+                "const sharp = await loadSharp();",
                 "const png = await sharp({ create: { width: 1, height: 1, channels: 4, background: '#ff0000' } }).png().toBuffer();",
                 "process.stdout.write(`sharp-ok:${png.byteLength}`);",
             ];
         } else {
             const { loadSharp } = await import("./sharpRuntime");
-            const png = await loadSharp()({ create: { width: 1, height: 1, channels: 4, background: '#ff0000' } }).png().toBuffer();
+            const png = await (await loadSharp())({ create: { width: 1, height: 1, channels: 4, background: '#ff0000' } }).png().toBuffer();
             program = [
                 `import { defaultPetImageInfoDecoder } from ${JSON.stringify(join(repoRoot, "apps/cli/src/pets/validation/validatePetAtlas.ts"))};`,
                 "if (process.env.HAPPIER_SHARP_AMBIENT_TRAP) throw new Error('Project dotenv was loaded');",
