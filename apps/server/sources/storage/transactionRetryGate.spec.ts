@@ -77,6 +77,29 @@ describe("TransactionRetryGate", () => {
         expect(gate.activeCount).toBe(0);
     });
 
+    it("takes the gate without waiting only when it is free right now", async () => {
+        const gate = new TransactionRetryGate();
+        const shared = gate.tryAcquire("shared");
+        expect(shared).not.toBeNull();
+        expect(gate.tryAcquire("exclusive")).toBeNull();
+        expect(gate.tryAcquire("shared")).not.toBeNull();
+
+        const gate2 = new TransactionRetryGate();
+        const holder = await gate2.acquire("shared", 1_000);
+        const queued = gate2.acquire("exclusive", 1_000);
+        // A queued exclusive retry keeps new attempts out; tryAcquire does not join the queue.
+        expect(gate2.tryAcquire("shared")).toBeNull();
+        expect(gate2.waitingCount).toBe(1);
+        holder();
+        const releaseExclusive = await queued;
+        expect(gate2.tryAcquire("shared")).toBeNull();
+        releaseExclusive();
+        const release = gate2.tryAcquire("exclusive");
+        expect(release).not.toBeNull();
+        release!();
+        expect(gate2.activeCount).toBe(0);
+    });
+
     it("ignores a second release call", async () => {
         const gate = new TransactionRetryGate();
         const release = await gate.acquire("shared", 1_000);

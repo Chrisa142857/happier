@@ -13,7 +13,8 @@ import { warn } from "@/utils/logging/log";
  * 500 on message send when many writers bumped the same Account.seq row).
  *
  * Waiting is capped: a waiter that is not let in within `maxWaitMs` proceeds without the gate,
- * so a stuck transaction can slow writes down but never stall them.
+ * so a stuck transaction can slow writes down but never stall them. A transaction with a request
+ * deadline does not wait at all: it takes the gate if it is free and otherwise runs without it.
  */
 export type TransactionGateMode = "shared" | "exclusive";
 
@@ -67,6 +68,16 @@ export class TransactionRetryGate {
             timer.unref?.();
             this.waiters.push(waiter);
         });
+    }
+
+    /**
+     * Takes the gate only if it can be granted right now, without joining the queue. Returns null
+     * when another attempt holds or waits for it. Used by deadline-bound transactions, so another
+     * writer's conflict retry never spends their request budget.
+     */
+    tryAcquire(mode: TransactionGateMode): TransactionGateRelease | null {
+        if (this.waiters.length > 0 || !this.canGrant(mode)) return null;
+        return this.grantNow(mode);
     }
 
     private canGrant(mode: TransactionGateMode): boolean {

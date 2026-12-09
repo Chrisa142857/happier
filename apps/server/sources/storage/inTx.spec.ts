@@ -137,6 +137,39 @@ describe("inTx", () => {
         expect(transactionRetryGate.activeCount).toBe(0);
     });
 
+    it("does not hold a deadline-bound transaction behind another writer's conflict retry", async () => {
+        restoreEnv(envSnapshot);
+        applyEnvValues({
+            HAPPY_DB_PROVIDER: undefined,
+            HAPPIER_DB_PROVIDER: undefined,
+            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: undefined,
+        });
+
+        const { inTx } = await import("./inTx");
+        const { transactionRetryGate } = await import("./transactionRetryGate");
+        // Free gate: the deadline-bound attempt still holds it, so a later exclusive retry waits for it.
+        let heldWhileRunning = -1;
+        await expect(inTx(async () => {
+            heldWhileRunning = transactionRetryGate.activeCount;
+            return 1;
+        }, { deadlineAtMs: Date.now() + 9_000 })).resolves.toBe(1);
+        expect(heldWhileRunning).toBe(1);
+
+        // Another writer's retry runs alone: the deadline-bound attempt runs now instead of waiting.
+        const releaseExclusive = await transactionRetryGate.acquire("exclusive", 60_000);
+        try {
+            const run = inTx(async () => 2, { deadlineAtMs: Date.now() + 9_000 });
+            const outcome = await Promise.race([
+                run.then((value) => ({ value })),
+                new Promise<"waited">((resolve) => setTimeout(() => resolve("waited"), 1_000)),
+            ]);
+            expect(outcome).toEqual({ value: 2 });
+        } finally {
+            releaseExclusive();
+        }
+        expect(transactionRetryGate.activeCount).toBe(0);
+    });
+
     it("does not use the retry gate for a nested inTx or when disabled", async () => {
         restoreEnv(envSnapshot);
         applyEnvValues({

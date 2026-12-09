@@ -273,13 +273,12 @@ export async function inTx<T>(fn: (tx: Tx) => Promise<T>, options: InTxOptions =
         let releaseGate: TransactionGateRelease | null = null;
         try {
             if (retryGateConfig) {
-                const gateMaxWaitMs = options.deadlineAtMs === undefined
-                    ? retryGateConfig.maxWaitMs
-                    : Math.max(0, Math.min(retryGateConfig.maxWaitMs, options.deadlineAtMs - Date.now()));
-                releaseGate = await transactionRetryGate.acquire(
-                    conflicts >= retryGateConfig.exclusiveAfterConflicts ? "exclusive" : "shared",
-                    gateMaxWaitMs,
-                );
+                const gateMode = conflicts >= retryGateConfig.exclusiveAfterConflicts ? "exclusive" : "shared";
+                // A deadline-bound request never waits on the gate, so another writer's conflict
+                // retry cannot spend its budget; it holds the gate only when the gate is free.
+                releaseGate = options.deadlineAtMs === undefined
+                    ? await transactionRetryGate.acquire(gateMode, retryGateConfig.maxWaitMs)
+                    : transactionRetryGate.tryAcquire(gateMode);
             }
             const bounded = options.deadlineAtMs === undefined
                 ? null
