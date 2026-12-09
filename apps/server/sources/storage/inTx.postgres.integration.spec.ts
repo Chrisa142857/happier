@@ -40,7 +40,7 @@ describe.skipIf(!databaseUrl)("inTx on PostgreSQL under contention on one Accoun
     });
 
     async function burst(accountId: string, options: { writeLaneKey?: string } = {}) {
-        const { inTx } = await import("./inTx");
+        const { inTx } = await import("@/storage/inTx");
         let attempts = 0;
         await client.$executeRawUnsafe(`INSERT INTO "${schema}"."Account" (id) VALUES ('${accountId}')`);
         const results = await Promise.allSettled(Array.from({ length: writers }, () => inTx(async (tx) => {
@@ -84,7 +84,7 @@ describe.skipIf(!databaseUrl)("inTx on PostgreSQL under contention on one Accoun
         expect(failures).toEqual([]);
         expect(seq).toBe(writers);
 
-        const { transactionRetryGate } = await import("./transactionRetryGate");
+        const { transactionRetryGate } = await import("@/storage/transactionRetryGate");
         expect(transactionRetryGate.activeCount).toBe(0);
         expect(transactionRetryGate.waitingCount).toBe(0);
     });
@@ -110,14 +110,16 @@ describe.skipIf(!databaseUrl)("inTx on PostgreSQL under contention on one Accoun
             HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: undefined,
             HAPPIER_DB_TX_RETRY_GATE_MAX_WAIT_MS: "5000",
         });
-        const { inTx } = await import("./inTx");
-        const startedAtMs = Date.now();
+        const { inTx } = await import("@/storage/inTx");
+        const { transactionWriteLanes } = await import("@/storage/transactionRetryGate");
+        const acquire = vi.spyOn(transactionWriteLanes, "acquire");
         const nested = await inTx(async () => await inTx(
             async (tx) => await tx.account.count(),
             { writeLaneKey: "account:acct-nested" },
         ), { writeLaneKey: "account:acct-nested" });
         expect(typeof nested).toBe("number");
-        // Had the nested call queued behind its own outer transaction, it would wait out the 5s cap.
-        expect(Date.now() - startedAtMs).toBeLessThan(2_000);
+        // Only the outer call takes the lane; a nested call queued behind it would wait out the cap.
+        expect(acquire).toHaveBeenCalledTimes(1);
+        acquire.mockRestore();
     });
 });

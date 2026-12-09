@@ -221,7 +221,10 @@ describe("inTx", () => {
         expect(delayMock).toHaveBeenCalledTimes(1);
     });
 
-    it.each(["postgres", "mysql"])("reports acquisition unavailability with the original P2028 after retries are exhausted on %s", async (provider) => {
+    it.each([
+        ["postgres", 5],
+        ["mysql", 3],
+    ] as const)("reports acquisition unavailability with the original P2028 after retries are exhausted on %s", async (provider, retries) => {
         restoreEnv(envSnapshot);
         applyEnvValues({
             HAPPY_DB_PROVIDER: undefined,
@@ -239,9 +242,9 @@ describe("inTx", () => {
 
         expect(rejection).toBeInstanceOf(TransactionAcquisitionUnavailableError);
         expect(rejection).toMatchObject({ code: "P2028", cause: acquisitionError });
-        expect(transaction).toHaveBeenCalledTimes(6);
+        expect(transaction).toHaveBeenCalledTimes(retries + 1);
         expect(transactionBody).not.toHaveBeenCalled();
-        expect(delayMock).toHaveBeenCalledTimes(5);
+        expect(delayMock).toHaveBeenCalledTimes(retries);
     });
 
     it.each(["postgres", "sqlite", "mysql"])("does not retry an acquisition-shaped P2028 after the transaction callback starts on %s", async (provider) => {

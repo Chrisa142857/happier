@@ -62,6 +62,8 @@ const DEFAULT_SQLITE_TRANSACTION_TIMEOUT_MS = 10_000;
 // Keep default inTx retry scheduling inside request/client timeout envelopes; raise via env only for known background paths.
 const DEFAULT_SQLITE_TRANSACTION_TOTAL_RETRY_BUDGET_MS = 25_000;
 const DEFAULT_POSTGRES_TRANSACTION_MAX_RETRIES = 5;
+// MySQL and PGlite keep the original limit; only Postgres gained the retry gate.
+const DEFAULT_OTHER_TRANSACTION_MAX_RETRIES = 3;
 const DEFAULT_TRANSACTION_RETRY_GATE_MAX_WAIT_MS = 15_000;
 const DEFAULT_TRANSACTION_EXCLUSIVE_AFTER_CONFLICTS = 1;
 const POSTGRES_TRANSACTION_RETRY_BASE_DELAY_MS = 100;
@@ -252,7 +254,10 @@ export async function inTx<T>(fn: (tx: Tx) => Promise<T>, options: InTxOptions =
     }
     let conflicts = 0;
     const maxRetries = sqliteTransactionConfig?.maxRetries
-        ?? readTransactionMaxRetriesFromEnv(process.env, DEFAULT_POSTGRES_TRANSACTION_MAX_RETRIES);
+        ?? readTransactionMaxRetriesFromEnv(
+            process.env,
+            provider === "postgres" ? DEFAULT_POSTGRES_TRANSACTION_MAX_RETRIES : DEFAULT_OTHER_TRANSACTION_MAX_RETRIES,
+        );
     const startedAtMs = Date.now();
     let counter = 0;
     let transactionCallbackEntered = false;

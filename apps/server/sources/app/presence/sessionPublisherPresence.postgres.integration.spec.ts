@@ -40,7 +40,7 @@ describe.skipIf(!databaseUrl)("session publisher presence on PostgreSQL", () => 
     });
 
     it("runs a current-publisher transaction in the account's write lane", async () => {
-        const { createSessionPublisherPresence } = await import("./sessionPublisherPresence");
+        const { createSessionPublisherPresence } = await import("@/app/presence/sessionPublisherPresence");
         const owner = await client.account.create({ data: { publicKey: `pk-${randomUUID()}` }, select: { id: true } });
         const machineId = `machine-${randomUUID()}`;
         await client.machine.create({ data: { id: machineId, accountId: owner.id, metadata: "{}" } });
@@ -61,6 +61,7 @@ describe.skipIf(!databaseUrl)("session publisher presence on PostgreSQL", () => 
 
         // Another write of the same account (a message send, a queue enqueue) holds the lane.
         const releaseLane = await transactionWriteLanes.acquire(accountWriteLaneKey(owner.id), 60_000);
+        const acquire = vi.spyOn(transactionWriteLanes, "acquire");
         const action = vi.fn(async () => "materialized");
         const run = presence.runAsCurrentPublisherInTx({
             socket,
@@ -68,11 +69,13 @@ describe.skipIf(!databaseUrl)("session publisher presence on PostgreSQL", () => 
             deadlineAtMs: Date.now() + 10_000,
             action,
         });
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        // Once it is queued behind the held lane, only a release (or the 10s cap) lets it run.
+        await vi.waitFor(() => expect(acquire).toHaveBeenCalledWith(accountWriteLaneKey(owner.id), expect.any(Number)));
         expect(action.mock.calls.length).toBe(0);
 
         releaseLane();
         await expect(run).resolves.toEqual({ status: "current", value: "materialized" });
         expect(action.mock.calls.length).toBe(1);
+        acquire.mockRestore();
     });
 });

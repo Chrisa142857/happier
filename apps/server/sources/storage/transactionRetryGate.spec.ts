@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { TransactionRetryGate, TransactionWriteLanes, isInsideGatedTransaction, runInsideGatedTransaction } from "./transactionRetryGate";
+import { TransactionRetryGate, TransactionWriteLanes, isInsideGatedTransaction, runInsideGatedTransaction } from "@/storage/transactionRetryGate";
 
 function flush(): Promise<void> {
     return new Promise((resolve) => setImmediate(resolve));
