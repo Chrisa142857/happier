@@ -122,7 +122,7 @@ describe("inTx", () => {
         applyEnvValues({
             HAPPY_DB_PROVIDER: undefined,
             HAPPIER_DB_PROVIDER: undefined,
-            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: undefined,
+            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: "true",
         });
         transaction
             .mockRejectedValueOnce(Object.assign(new Error("write conflict"), { code: "P2034" }))
@@ -142,7 +142,7 @@ describe("inTx", () => {
         applyEnvValues({
             HAPPY_DB_PROVIDER: undefined,
             HAPPIER_DB_PROVIDER: undefined,
-            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: undefined,
+            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: "true",
         });
 
         const { inTx } = await import("./inTx");
@@ -175,7 +175,7 @@ describe("inTx", () => {
         applyEnvValues({
             HAPPY_DB_PROVIDER: undefined,
             HAPPIER_DB_PROVIDER: undefined,
-            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: undefined,
+            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: "true",
         });
 
         const { inTx } = await import("./inTx");
