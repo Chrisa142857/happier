@@ -7,6 +7,7 @@ import {
     isInsideGatedTransaction,
     runInsideGatedTransaction,
     transactionRetryGate,
+    transactionWriteLanes,
     type TransactionGateRelease,
 } from "@/storage/transactionRetryGate";
 
@@ -14,6 +15,11 @@ export type Tx = TransactionClient;
 
 export type InTxOptions = Readonly<{
     deadlineAtMs?: number;
+    /**
+     * Transactions with the same key run one at a time in this process (see
+     * TransactionWriteLanes). Hot writers of one account pass accountWriteLaneKey(accountId).
+     */
+    writeLaneKey?: string;
 }>;
 
 export class TransactionAcquisitionUnavailableError extends Error {
@@ -232,6 +238,18 @@ export async function inTx<T>(fn: (tx: Tx) => Promise<T>, options: InTxOptions =
     const retryGateConfig = isInsideGatedTransaction()
         ? null
         : readTransactionRetryGateConfigFromEnv(process.env, provider);
+    if (retryGateConfig && options.writeLaneKey) {
+        const laneMaxWaitMs = options.deadlineAtMs === undefined
+            ? retryGateConfig.maxWaitMs
+            : Math.max(0, Math.min(retryGateConfig.maxWaitMs, options.deadlineAtMs - Date.now()));
+        // Held across every attempt, so a retry keeps its turn in the lane.
+        const releaseLane = await transactionWriteLanes.acquire(options.writeLaneKey, laneMaxWaitMs);
+        try {
+            return await inTx(fn, { ...options, writeLaneKey: undefined });
+        } finally {
+            releaseLane();
+        }
+    }
     let conflicts = 0;
     const maxRetries = sqliteTransactionConfig?.maxRetries
         ?? readTransactionMaxRetriesFromEnv(process.env, DEFAULT_POSTGRES_TRANSACTION_MAX_RETRIES);

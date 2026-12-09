@@ -39,21 +39,24 @@ describe.skipIf(!databaseUrl)("inTx on PostgreSQL under contention on one Accoun
         await client.$disconnect();
     });
 
-    async function burst(accountId: string) {
+    async function burst(accountId: string, options: { writeLaneKey?: string } = {}) {
         const { inTx } = await import("./inTx");
+        let attempts = 0;
         await client.$executeRawUnsafe(`INSERT INTO "${schema}"."Account" (id) VALUES ('${accountId}')`);
         const results = await Promise.allSettled(Array.from({ length: writers }, () => inTx(async (tx) => {
+            attempts += 1;
             await tx.account.findUnique({ where: { id: accountId }, select: { seq: true } });
             // Stand-in for the other statements of a message write and the database round trips.
             await new Promise((resolve) => setTimeout(resolve, 20));
             await tx.account.updateMany({ where: { id: accountId }, data: { seq: { increment: 1 } } });
-        })));
+        }, options)));
         const rows = await client.$queryRawUnsafe<Array<{ seq: number }>>(
             `SELECT seq FROM "${schema}"."Account" WHERE id = '${accountId}'`,
         );
         return {
             failures: results.filter((r) => r.status === "rejected").map((r) => (r as PromiseRejectedResult).reason),
             seq: rows[0]!.seq,
+            attempts,
         };
     }
 
@@ -84,5 +87,37 @@ describe.skipIf(!databaseUrl)("inTx on PostgreSQL under contention on one Accoun
         const { transactionRetryGate } = await import("./transactionRetryGate");
         expect(transactionRetryGate.activeCount).toBe(0);
         expect(transactionRetryGate.waitingCount).toBe(0);
+    });
+
+    it("runs writers that share a write lane one after another, so none of them loses a conflict", async () => {
+        applyEnvValues({
+            HAPPIER_DB_PROVIDER: undefined,
+            HAPPY_DB_PROVIDER: undefined,
+            HAPPIER_DB_TX_MAX_RETRIES: "1",
+            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: undefined,
+        });
+        const { failures, seq, attempts } = await burst("acct-lane", { writeLaneKey: "account:acct-lane" });
+        expect(failures).toEqual([]);
+        expect(seq).toBe(writers);
+        // Each transaction body ran once: no writer was rolled back and retried.
+        expect(attempts).toBe(writers);
+    });
+
+    it("lets a nested inTx inside a real transaction skip the lane its outer transaction holds", async () => {
+        applyEnvValues({
+            HAPPIER_DB_PROVIDER: undefined,
+            HAPPY_DB_PROVIDER: undefined,
+            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: undefined,
+            HAPPIER_DB_TX_RETRY_GATE_MAX_WAIT_MS: "5000",
+        });
+        const { inTx } = await import("./inTx");
+        const startedAtMs = Date.now();
+        const nested = await inTx(async () => await inTx(
+            async (tx) => await tx.account.count(),
+            { writeLaneKey: "account:acct-nested" },
+        ), { writeLaneKey: "account:acct-nested" });
+        expect(typeof nested).toBe("number");
+        // Had the nested call queued behind its own outer transaction, it would wait out the 5s cap.
+        expect(Date.now() - startedAtMs).toBeLessThan(2_000);
     });
 });

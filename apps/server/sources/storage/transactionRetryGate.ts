@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { warn } from "@/utils/logging/log";
 
 /**
  * In-process gate that lets a Postgres transaction retry run on its own.
@@ -60,6 +61,7 @@ export class TransactionRetryGate {
                 if (index >= 0) this.waiters.splice(index, 1);
                 // Give up on the gate rather than stall the request; later waiters may now fit.
                 this.drain();
+                warn({ module: "db-tx" }, `Transaction retry gate wait exceeded ${maxWaitMs}ms (${mode}); running without the gate`);
                 resolve(() => {});
             }, Math.max(0, maxWaitMs));
             timer.unref?.();
@@ -103,6 +105,75 @@ export class TransactionRetryGate {
     }
 }
 
+/**
+ * In-process write lanes: transactions that name the same lane run one after another.
+ *
+ * Every message write, pending-queue write and draft save of an account bumps the same
+ * Account.seq row (markAccountChanged), and every message write of a session bumps Session.seq.
+ * Run concurrently under Serializable isolation, those writers abort each other and retry. A
+ * lane makes them wait their turn in arrival order instead, so a write from the user is never
+ * rolled back because an agent of the same account wrote at the same moment, and conflicts no
+ * longer push other accounts' transactions behind an exclusive retry of the gate above.
+ *
+ * Waiting uses the gate's cap: a waiter that is not let in within `maxWaitMs` proceeds without
+ * the lane and falls back to conflict retries, so a stuck holder slows a lane but never stalls it.
+ */
+export class TransactionWriteLanes {
+    private readonly lanes = new Map<string, Array<() => void>>();
+
+    /** Number of lanes with a holder (for tests and diagnostics). */
+    get activeLaneCount(): number {
+        return this.lanes.size;
+    }
+
+    acquire(key: string, maxWaitMs: number): Promise<TransactionGateRelease> {
+        const queue = this.lanes.get(key);
+        if (!queue) {
+            this.lanes.set(key, []);
+            return Promise.resolve(this.releaseFor(key));
+        }
+        return new Promise<TransactionGateRelease>((resolve) => {
+            let settled = false;
+            const grant = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(this.releaseFor(key));
+            };
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                const index = queue.indexOf(grant);
+                if (index >= 0) queue.splice(index, 1);
+                warn({ module: "db-tx" }, `Transaction write lane wait exceeded ${maxWaitMs}ms; running outside the lane`);
+                resolve(() => {});
+            }, Math.max(0, maxWaitMs));
+            timer.unref?.();
+            queue.push(grant);
+        });
+    }
+
+    private releaseFor(key: string): TransactionGateRelease {
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            const queue = this.lanes.get(key);
+            const next = queue?.shift();
+            if (next) {
+                next();
+            } else {
+                this.lanes.delete(key);
+            }
+        };
+    }
+}
+
+/** Lane shared by the transactions that bump one account's Account.seq on the hot write paths. */
+export function accountWriteLaneKey(accountId: string): string {
+    return `account:${accountId}`;
+}
+
 const insideGatedTransaction = new AsyncLocalStorage<true>();
 
 /**
@@ -119,3 +190,4 @@ export function runInsideGatedTransaction<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export const transactionRetryGate = new TransactionRetryGate();
+export const transactionWriteLanes = new TransactionWriteLanes();

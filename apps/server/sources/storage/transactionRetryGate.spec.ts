@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { TransactionRetryGate, isInsideGatedTransaction, runInsideGatedTransaction } from "./transactionRetryGate";
+import { TransactionRetryGate, TransactionWriteLanes, isInsideGatedTransaction, runInsideGatedTransaction } from "./transactionRetryGate";
 
 function flush(): Promise<void> {
     return new Promise((resolve) => setImmediate(resolve));
@@ -93,5 +93,36 @@ describe("TransactionRetryGate", () => {
         });
         expect(inside).toBe(true);
         expect(isInsideGatedTransaction()).toBe(false);
+    });
+});
+
+describe("TransactionWriteLanes", () => {
+    it("runs holders of one lane in arrival order while other lanes proceed", async () => {
+        const lanes = new TransactionWriteLanes();
+        const events: string[] = [];
+        const first = await lanes.acquire("account:a", 1_000);
+        const second = lanes.acquire("account:a", 1_000).then((release) => { events.push("a2"); return release; });
+        const third = lanes.acquire("account:a", 1_000).then((release) => { events.push("a3"); return release; });
+        const other = await lanes.acquire("account:b", 1_000);
+        events.push("b1");
+        await flush();
+        expect(events).toEqual(["b1"]);
+
+        first();
+        (await second)();
+        (await third)();
+        other();
+        expect(events).toEqual(["b1", "a2", "a3"]);
+        expect(lanes.activeLaneCount).toBe(0);
+    });
+
+    it("lets a waiter proceed without the lane once its wait is capped", async () => {
+        const lanes = new TransactionWriteLanes();
+        const stuck = await lanes.acquire("account:a", 1_000);
+        const capped = await lanes.acquire("account:a", 5);
+        capped();
+        expect(lanes.activeLaneCount).toBe(1);
+        stuck();
+        expect(lanes.activeLaneCount).toBe(0);
     });
 });
