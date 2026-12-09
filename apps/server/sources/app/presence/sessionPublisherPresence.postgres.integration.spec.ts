@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { PrismaClient } from "@prisma/client";
 
+import { applyEnvValues, restoreEnv, snapshotEnv } from "@/testkit/env";
 import { accountWriteLaneKey, transactionWriteLanes } from "@/storage/transactionRetryGate";
 
 // Replace only the persistence boundary with a real, isolated PostgreSQL client.
@@ -25,8 +26,16 @@ describe.skipIf(!databaseUrl)("session publisher presence on PostgreSQL", () => 
     const url = new URL(databaseUrl ?? "postgresql://localhost/unused");
     url.searchParams.set("schema", schema);
     const client = new PrismaClient({ datasources: { db: { url: url.toString() } } });
+    const envSnapshot = snapshotEnv();
 
     beforeAll(async () => {
+        // The account write lane exists only on Postgres with the retry gate on; do not inherit them.
+        applyEnvValues({
+            HAPPIER_DB_PROVIDER: "postgres",
+            HAPPY_DB_PROVIDER: undefined,
+            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: "true",
+            HAPPY_DB_TX_SERIALIZE_CONFLICT_RETRIES: undefined,
+        });
         execFileSync("yarn", ["-s", "prisma", "migrate", "deploy"], {
             cwd: serverRoot,
             env: { ...process.env, DATABASE_URL: url.toString() },
@@ -35,6 +44,7 @@ describe.skipIf(!databaseUrl)("session publisher presence on PostgreSQL", () => 
         boundary.client = client;
     }, 120_000);
     afterAll(async () => {
+        restoreEnv(envSnapshot);
         await client.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
         await client.$disconnect();
     });
