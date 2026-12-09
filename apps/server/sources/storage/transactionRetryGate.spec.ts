@@ -1,0 +1,97 @@
+import { describe, expect, it } from "vitest";
+
+import { TransactionRetryGate, isInsideGatedTransaction, runInsideGatedTransaction } from "./transactionRetryGate";
+
+function flush(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve));
+}
+
+describe("TransactionRetryGate", () => {
+    it("lets shared attempts run together", async () => {
+        const gate = new TransactionRetryGate();
+        const a = await gate.acquire("shared", 1_000);
+        const b = await gate.acquire("shared", 1_000);
+        expect(gate.activeCount).toBe(2);
+        a();
+        b();
+        expect(gate.activeCount).toBe(0);
+    });
+
+    it("runs an exclusive attempt only after in-flight shared attempts finish, and holds back new ones", async () => {
+        const gate = new TransactionRetryGate();
+        const events: string[] = [];
+        const first = await gate.acquire("shared", 1_000);
+
+        const exclusive = gate.acquire("exclusive", 1_000).then((release) => {
+            events.push("exclusive");
+            return release;
+        });
+        const lateShared = gate.acquire("shared", 1_000).then((release) => {
+            events.push("late-shared");
+            return release;
+        });
+        await flush();
+        expect(events).toEqual([]);
+
+        first();
+        const releaseExclusive = await exclusive;
+        await flush();
+        expect(events).toEqual(["exclusive"]);
+        expect(gate.activeCount).toBe(1);
+
+        releaseExclusive();
+        (await lateShared)();
+        expect(events).toEqual(["exclusive", "late-shared"]);
+        expect(gate.activeCount).toBe(0);
+        expect(gate.waitingCount).toBe(0);
+    });
+
+    it("runs queued exclusive attempts one at a time", async () => {
+        const gate = new TransactionRetryGate();
+        const holder = await gate.acquire("shared", 1_000);
+        const one = gate.acquire("exclusive", 1_000);
+        const two = gate.acquire("exclusive", 1_000);
+        holder();
+        const releaseOne = await one;
+        let twoGranted = false;
+        void two.then(() => { twoGranted = true; });
+        await flush();
+        expect(twoGranted).toBe(false);
+        releaseOne();
+        (await two)();
+        expect(gate.activeCount).toBe(0);
+    });
+
+    it("stops waiting after maxWaitMs so a stuck transaction cannot stall writes", async () => {
+        const gate = new TransactionRetryGate();
+        const stuck = await gate.acquire("shared", 1_000);
+        const startedAt = Date.now();
+        const release = await gate.acquire("exclusive", 20);
+        expect(Date.now() - startedAt).toBeGreaterThanOrEqual(15);
+        // A timed-out waiter does not hold the gate, and the queue is clear for others.
+        expect(gate.waitingCount).toBe(0);
+        release();
+        const next = await gate.acquire("shared", 1_000);
+        next();
+        stuck();
+        expect(gate.activeCount).toBe(0);
+    });
+
+    it("ignores a second release call", async () => {
+        const gate = new TransactionRetryGate();
+        const release = await gate.acquire("shared", 1_000);
+        release();
+        release();
+        expect(gate.activeCount).toBe(0);
+    });
+
+    it("tracks whether code runs inside a gated transaction", async () => {
+        expect(isInsideGatedTransaction()).toBe(false);
+        const inside = await runInsideGatedTransaction(async () => {
+            await flush();
+            return isInsideGatedTransaction();
+        });
+        expect(inside).toBe(true);
+        expect(isInsideGatedTransaction()).toBe(false);
+    });
+});

@@ -99,7 +99,7 @@ describe("inTx", () => {
         expect(delayMock).toHaveBeenCalledTimes(1);
     });
 
-    it("gives up on P2034 after three retries by default", async () => {
+    it("gives up on P2034 after five retries by default", async () => {
         restoreEnv(envSnapshot);
         applyEnvValues({
             HAPPY_DB_PROVIDER: undefined,
@@ -113,8 +113,49 @@ describe("inTx", () => {
         const { inTx } = await import("./inTx");
         await expect(inTx(async () => 1)).rejects.toBe(conflict);
 
-        expect(transaction).toHaveBeenCalledTimes(4);
-        expect(delayMock).toHaveBeenCalledTimes(3);
+        expect(transaction).toHaveBeenCalledTimes(6);
+        expect(delayMock).toHaveBeenCalledTimes(5);
+    });
+
+    it("runs the retry after a P2034 conflict alone behind the retry gate on postgres", async () => {
+        restoreEnv(envSnapshot);
+        applyEnvValues({
+            HAPPY_DB_PROVIDER: undefined,
+            HAPPIER_DB_PROVIDER: undefined,
+            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: undefined,
+        });
+        transaction
+            .mockRejectedValueOnce(Object.assign(new Error("write conflict"), { code: "P2034" }))
+            .mockImplementationOnce(async (fn: any, _opts?: any) => fn({} as any));
+
+        const { inTx } = await import("./inTx");
+        const { transactionRetryGate } = await import("./transactionRetryGate");
+        const acquire = vi.spyOn(transactionRetryGate, "acquire");
+
+        await expect(inTx(async () => 5)).resolves.toBe(5);
+        expect(acquire.mock.calls.map(([mode]) => mode)).toEqual(["shared", "exclusive"]);
+        expect(transactionRetryGate.activeCount).toBe(0);
+    });
+
+    it("does not use the retry gate for a nested inTx or when disabled", async () => {
+        restoreEnv(envSnapshot);
+        applyEnvValues({
+            HAPPY_DB_PROVIDER: undefined,
+            HAPPIER_DB_PROVIDER: undefined,
+            HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: undefined,
+        });
+
+        const { inTx } = await import("./inTx");
+        const { transactionRetryGate } = await import("./transactionRetryGate");
+        const acquire = vi.spyOn(transactionRetryGate, "acquire");
+
+        await expect(inTx(async () => inTx(async () => 6))).resolves.toBe(6);
+        expect(acquire).toHaveBeenCalledTimes(1);
+
+        acquire.mockClear();
+        applyEnvValues({ HAPPIER_DB_TX_SERIALIZE_CONFLICT_RETRIES: "0" });
+        await expect(inTx(async () => 7)).resolves.toBe(7);
+        expect(acquire).not.toHaveBeenCalled();
     });
 
     it("reads the P2034 retry limit from HAPPIER_DB_TX_MAX_RETRIES on postgres", async () => {
@@ -198,9 +239,9 @@ describe("inTx", () => {
 
         expect(rejection).toBeInstanceOf(TransactionAcquisitionUnavailableError);
         expect(rejection).toMatchObject({ code: "P2028", cause: acquisitionError });
-        expect(transaction).toHaveBeenCalledTimes(4);
+        expect(transaction).toHaveBeenCalledTimes(6);
         expect(transactionBody).not.toHaveBeenCalled();
-        expect(delayMock).toHaveBeenCalledTimes(3);
+        expect(delayMock).toHaveBeenCalledTimes(5);
     });
 
     it.each(["postgres", "sqlite", "mysql"])("does not retry an acquisition-shaped P2028 after the transaction callback starts on %s", async (provider) => {
